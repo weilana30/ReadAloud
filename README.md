@@ -1,52 +1,78 @@
 # Read Aloud
 
-Native macOS menu bar app that reads text aloud: a selection, a window's text (Accessibility), or any window via OCR (Kindle, PDFs, images). Follows light/dark mode. No Xcode needed; builds with the Swift toolchain from Command Line Tools.
+A native macOS menu bar app that reads any window aloud: a paper in Safari or Preview, or a book in the Kindle app. It follows along with a gliding word highlight, turns pages by itself, and runs fully on your Mac. No account, no cloud and no paid APIs.
+
+- **Start reading** from the menu bar, pick a window, and it works out whether to use the app's own text (Accessibility) or read the screen with OCR (Kindle, image PDFs).
+- **Natural on-device voices**: Kokoro-82M, Qwen3-TTS 0.6B and Phonon 31M, plus Apple's built-in voices as a fallback.
+- **Hands-free**: turns the page after the last word, follows you when you scroll or turn pages yourself, and remembers your place in each document.
+- **Floating control bar** that never steals focus: previous/next paragraph, play/pause, speed, voice, and an auto page-turn toggle for books.
+- **⌥-click** any word to continue from there. **⌥⎋** reads the current selection.
+
+Built with Swift, SwiftUI and AppKit, using ScreenCaptureKit and Vision for OCR. It builds with the Command Line Tools alone; Xcode isn't needed.
+
+## Requirements
+
+- Apple silicon Mac, macOS 14 (Sonoma) or later
+- Xcode Command Line Tools (`xcode-select --install`), Swift 5.9+
+- About 400 MB for the Kokoro voice. The optional Qwen3/Phonon voices need Python 3.10–3.12 and about 4 GB of disk.
 
 ## Build and run
 
-- Build: `scripts/build.sh` (outputs `build/ReadAloud.app`)
-- Run: `open build/ReadAloud.app`, then use the waveform icon in the menu bar.
+```bash
+scripts/fetch-kokoro.sh   # optional: downloads the Kokoro voice into Vendor/ (not committed)
+scripts/setup-mlx.sh      # optional: Python venv + Qwen3-TTS and Phonon models
+scripts/build.sh          # builds build/ReadAloud.app
+open build/ReadAloud.app
+```
+
+Without the optional steps the app builds and uses Apple's built-in voices.
 
 ## Permissions
 
-- **Screen Recording**: OCR and window thumbnails.
-- **Accessibility** (also covers posting key events): reading selections and window text, and turning pages. Without it, the current page is still read; the popover shows a "Permissions…" row.
-- Both are listed in System Settings > Privacy & Security. The popover only shows the rows that are still missing.
+The app asks for two permissions in System Settings → Privacy & Security:
 
-### Stable signing (keeps permissions across rebuilds)
+- **Screen Recording**: OCR of windows (Kindle) and the window picker thumbnails.
+- **Accessibility**: reading selections and window text, turning pages, and ⌥-click.
 
-Ad-hoc signing makes macOS treat every rebuild as a new app. Create a local certificate once:
+### Keep permissions across rebuilds
 
-1. Keychain Access > Certificate Assistant > Create a Certificate…
-2. Name: `ReadAloud Local Signing`; Identity Type: Self Signed Root; Certificate Type: Code Signing.
-3. Rebuild; `scripts/build.sh` picks the certificate up automatically, then re-grant the permissions once.
+With ad-hoc signing, macOS treats every rebuild as a new app and forgets the permissions. Create a local signing certificate once and `scripts/build.sh` uses it automatically:
 
-Launch at login (popover toggle) may fail with ad-hoc signing; the popover shows a short message if so.
+1. Keychain Access → Certificate Assistant → Create a Certificate…
+2. Name `ReadAloud Local Signing`, Identity Type **Self Signed Root**, Certificate Type **Code Signing**.
+3. Rebuild, then grant both permissions once.
 
-## Hotkeys
+## Using it
 
-- **⌥⎋** read selection (or the frontmost window if nothing is selected)
-- **⌃⌥Space** play / pause
-- Control bar: ◀ previous sentence (hold: previous paragraph), ▶ next; Space, ←, → and ↑/↓ (speed) when the bar is active.
+| Action | How |
+|---|---|
+| Read a window | Menu bar icon → **Start reading** → pick a window |
+| Read a selection | Select text anywhere, press **⌥⎋** |
+| Play / pause | **⌃⌥Space**, or the control bar |
+| Next / previous paragraph | Control bar buttons, or → / ← (tap back twice for the previous paragraph) |
+| Jump to a word | **⌥-click** it in the window being read |
+| Speed | Speed chip on the bar (click to cycle, scroll to fine-tune) or the menu slider |
+| Auto page turns | 📖 toggle on the bar (books and PDFs) |
 
-## Debug flags
+## How it works
 
-Pass to `build/ReadAloud.app/Contents/MacOS/ReadAloud`:
+1. **Text**: Accessibility text when the app exposes it (Safari, Preview); otherwise a ScreenCaptureKit capture of just that window, OCR'd with Vision. The OCR is cleaned up: two-column order, headers, page numbers and Kindle chrome removed, hyphenated words rejoined.
+2. **Speech**: text is split into sentences and spoken a paragraph at a time. Kokoro runs in-process via [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx). Qwen3-TTS and Phonon run in a small local Python helper ([mlx-audio](https://github.com/Blaizzy/mlx-audio)) that the app starts on demand and stops when idle.
+3. **Highlight**: a click-through overlay draws a pill over the current word, using Accessibility word bounds or Vision word boxes.
+4. **Page turns**: Page Down or the right arrow is sent to the app after the last word; the next page is read ahead where possible to keep the pause short.
 
-- `--debug-speak`: read a sample text and show the bar; `--show-bar`: show the bar
-- `--read-app "Name"` or `"Name:title"`: read an app's window
-- `--dump-ax "App"`, `--dump-selection`: print Accessibility text / the selection
-- `--dump-ocr "App"`, `--dump-ocr-image <png>`: OCR an app window / an image
-- `--list-windows`, `--render-picker <png>`: window picker data / offscreen render
-- `--render-bar <prefix>`, `--render-popover <prefix>`: offscreen renders (`-light`/`-dark` PNGs)
-- `READALOUD_FAKE_PAGES=<dir>`: serve `1.txt`, `2.txt`, … (`last.txt` after) as pages, to test page-turn ordering and dedup without real key events
+## Development
 
-Log: `~/Library/Logs/ReadAloud.log`.
+- Logs: `~/Library/Logs/ReadAloud.log`
+- Self-test (every sentence spoken exactly once across simulated pages): `open -n build/ReadAloud.app --args --selftest-pages <dir>`
+- Other debug flags (`--dump-ocr`, `--dump-ax`, `--read-app`, `--render-bar`, `--demo-highlight`, …) are listed in `Sources/App.swift`.
 
-## Known limitations
+## Limitations
 
-- Highlight (off by default) tints the source paragraph/line frame, not individual words, and does not follow scrolling.
-- Page turns send PageDown (Kindle: Right arrow); apps that ignore background key events are briefly activated.
-- "Page N" in the status is the count of pages read this session, not the book's page number.
-- Apps that block screen capture (DRM video, some readers) give a blank capture and cannot be read.
-- Enhanced/Premium voices must be downloaded in System Settings > Accessibility > Spoken Content.
+- Apps that block screen capture can't be read by OCR.
+- Word highlighting for the neural voices is estimated within each sentence; Apple voices report exact word timing.
+- "Page N" in the status counts pages read this session, not the book's page number.
+
+## License
+
+MIT; see [LICENSE](LICENSE). The voice models and runtimes are downloaded separately, under their own licenses: Kokoro-82M and Qwen3-TTS (Apache 2.0), sherpa-onnx (Apache 2.0), ONNX Runtime (MIT) and espeak-ng (GPL-3.0). Check those before redistributing a build that bundles them.

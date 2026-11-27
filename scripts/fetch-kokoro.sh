@@ -8,6 +8,7 @@ SHERPA_VER="v1.13.8"
 LIB_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/$SHERPA_VER/sherpa-onnx-$SHERPA_VER-osx-arm64-shared-lib.tar.bz2"
 REL="https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models"
 # fp32 has audibly less background hiss than int8 (and runs faster on Apple silicon) but is ~325 MB instead of ~114 MB.
+# Optional: a local folder with already-downloaded files, to skip the downloads.
 PROTO="${READALOUD_KOKORO_PROTO:-/nonexistent}"
 
 mkdir -p "$V/lib" "$V/include" "$V/model"
