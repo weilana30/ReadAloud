@@ -156,6 +156,7 @@ struct ControlBarView: View {
             Button { speaker.nextParagraph() } label: { Image(systemName: "forward.fill") }
                 .help("Next paragraph")
 
+            if model.expanded {
             ZStack(alignment: .leading) {
                 captionText
                     .id(speaker.currentIndex)
@@ -167,8 +168,7 @@ struct ControlBarView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 8)
             .animation(barAnimation(), value: speaker.currentIndex)
-
-            if model.expanded {
+            .transition(.opacity)
                 Button {
                     speaker.speed = speedPresets.first { $0 > speaker.speed + 0.001 } ?? speedPresets[0]
                 } label: {
@@ -214,8 +214,9 @@ struct ControlBarView: View {
             }
         }
         .frame(height: 2)
-        .padding(.horizontal, 22)
-        .padding(.bottom, 4)
+        .padding(.horizontal, model.expanded ? 22 : 18)
+        .padding(.bottom, 3)
+        .opacity(model.expanded ? 1 : 0.8)
     }
 }
 
@@ -225,7 +226,7 @@ final class ControlBarController: ObservableObject {
     static let shared = ControlBarController()
     static let originKey = "controlBarOrigin"
     static let height: CGFloat = 46
-    static let collapsedWidth: CGFloat = 280
+    static let collapsedWidth: CGFloat = 124
     static let expandedWidth: CGFloat = 492
 
     @Published private(set) var isVisible = false
@@ -402,4 +403,5 @@ func renderControlBar(path: String, speaker: Speaker) {
     render(.light, expanded: true, to: path + "-light.png")
     render(.dark, expanded: true, to: path + "-dark.png")
     render(.light, expanded: false, to: path + "-light-min.png")
+    render(.dark, expanded: false, to: path + "-dark-min.png")
 }
