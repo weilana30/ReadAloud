@@ -40,9 +40,9 @@ extension Reader {
             let paras = txt.components(separatedBy: "\n\n").filter { !$0.isEmpty }
             return paras.isEmpty ? nil : Chunk(paras: paras, frames: paras.map { _ in nil }, source: "ocr")
         }
-        let ax = AXTextSource.visibleText(pid: t.pid, windowTitle: t.title, windowFrame: t.frame)
+        let ax = ProcessInfo.processInfo.environment["READALOUD_FORCE_OCR"] != nil ? [] : AXTextSource.visibleText(pid: t.pid, windowTitle: t.title, windowFrame: t.frame)   // env: test hook
         if ax.reduce(0, { $0 + $1.text.split(whereSeparator: \.isWhitespace).count }) >= 40 {
-            return Chunk(paras: ax.map(\.text), frames: ax.map { $0.frame }, source: "ax")
+            return Chunk(paras: ax.map(\.text), frames: ax.map { $0.frame }, source: "ax", words: AXTextSource.words(of: ax), win: t.frame)
         }
         guard CGPreflightScreenCaptureAccess() else { fetchIssue = "Can't read this window — grant Screen Recording"; return nil }
         do {
@@ -54,7 +54,12 @@ extension Reader {
             return Chunk(paras: ps.map(\.text), frames: ps.map { p in
                 CGRect(x: f.minX + p.boundingBox.minX * f.width, y: f.minY + p.boundingBox.minY * f.height,
                        width: p.boundingBox.width * f.width, height: p.boundingBox.height * f.height)
-            }, source: "ocr")
+            }, source: "ocr", words: ps.flatMap { $0.words }.compactMap { w in
+                let n = WordMapper.norm(w.text)
+                guard !n.isEmpty else { return nil }
+                return SourceWord(norm: n, rect: CGRect(x: f.minX + w.box.minX * f.width, y: f.minY + w.box.minY * f.height,
+                                                        width: w.box.width * f.width, height: w.box.height * f.height))
+            }, win: t.frame)
         } catch { appLog("ocr failed: \(error.localizedDescription)"); return nil }
     }
 

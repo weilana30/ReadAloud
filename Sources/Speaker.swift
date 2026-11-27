@@ -45,6 +45,8 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     private(set) var loadGeneration = 0
     /// Called (main thread) whenever a sentence starts being spoken.
     var onSentenceStart: ((Int, String) -> Void)?
+    /// Called (main thread) for each word about to be spoken: range within the current sentence string (UTF-16).
+    var onWord: ((NSRange) -> Void)?
     private var currentUtterance: AVSpeechUtterance?
     private let logger = Logger(subsystem: "com.andrewweiland.readaloud", category: "speaker")
     private let logURL = FileManager.default.homeDirectoryForCurrentUser
@@ -270,6 +272,7 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         DispatchQueue.main.async {
             guard utterance === self.currentUtterance else { return }
             self.currentWordRange = range
+            self.onWord?(range)
             if self.pendingStop != nil { self.firePendingStop() }
         }
     }

@@ -136,6 +136,37 @@ struct ControlBarView: View {
         if let m = speaker.statusMessage, !speaker.isSpeaking { return m }
         return speaker.currentSentence.isEmpty ? "Nothing to read" : speaker.currentSentence
     }
+    /// Sentence caption with the spoken word in accent color; long sentences show a window of text around the word.
+    private var captionText: Text {
+        let s = speaker.currentSentence
+        guard speaker.notice == nil, speaker.statusMessage == nil || speaker.isSpeaking, !s.isEmpty else { return Text(caption) }
+        return Text(Self.attributedCaption(s, word: speaker.currentWordRange))
+    }
+
+    static func attributedCaption(_ s: String, word: NSRange?, maxChars: Int = 44) -> AttributedString {
+        let ns = s as NSString
+        var text = s, w = word
+        if ns.length > maxChars, let wr = word, wr.location + wr.length <= ns.length {
+            var start = max(0, wr.location - 22)
+            if start > 0 {   // begin at a word boundary
+                let sp = ns.range(of: " ", range: NSRange(location: start, length: wr.location - start))
+                if sp.location != NSNotFound { start = sp.location + 1 }
+            }
+            let end = min(ns.length, wr.location + wr.length + 14)
+            let tail = end < ns.length ? "…" : ""
+            text = (start > 0 ? "…" : "") + ns.substring(with: NSRange(location: start, length: end - start)) + tail
+            w = NSRange(location: wr.location - start + (start > 0 ? 1 : 0), length: wr.length)
+        }
+        var a = AttributedString(text)
+        if let w, let r = Range(w, in: text) {
+            let n1 = text.distance(from: text.startIndex, to: r.lowerBound), n2 = text.distance(from: text.startIndex, to: r.upperBound)
+            let lo = a.index(a.startIndex, offsetByCharacters: n1), hi = a.index(a.startIndex, offsetByCharacters: n2)
+            a[lo..<hi].foregroundColor = .accentColor
+            a[lo..<hi].font = .system(size: 12, weight: .semibold)
+        }
+        return a
+    }
+
     private var progress: Double {
         speaker.sentenceCount > 0 ? Double(speaker.currentIndex + 1) / Double(speaker.sentenceCount) : 0
     }
@@ -154,7 +185,7 @@ struct ControlBarView: View {
             Button { speaker.forward() } label: { Image(systemName: "forward.fill") }
 
             ZStack(alignment: .leading) {
-                Text(caption)
+                captionText
                     .id(speaker.currentIndex)
                     .transition(.opacity)
                     .foregroundStyle(speaker.notice == nil && speaker.statusMessage == nil ? Color.secondary : Color.primary)

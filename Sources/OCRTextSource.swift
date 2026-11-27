@@ -4,16 +4,23 @@ import ImageIO
 import ScreenCaptureKit
 import Vision
 
+struct OCRWord {
+    let text: String
+    let box: CGRect           // normalized, top-left origin
+}
+
 struct OCRLine {
     let text: String
     let boundingBox: CGRect   // normalized, top-left origin
     let confidence: Float
+    var words: [OCRWord] = []
 }
 
 struct OCRParagraph {
     let text: String
     let boundingBox: CGRect   // union of line boxes (normalized, top-left origin)
     let lineBoxes: [CGRect]
+    var words: [OCRWord] = []
 }
 
 enum OCRError: Error, LocalizedError {
@@ -89,9 +96,26 @@ enum OCRTextSource {
             guard let cand = obs.topCandidates(1).first else { continue }
             let b = obs.boundingBox
             let box = CGRect(x: b.minX, y: 1 - b.maxY, width: b.width, height: b.height)
-            lines.append(OCRLine(text: cand.string.trimmingCharacters(in: .whitespaces), boundingBox: box, confidence: cand.confidence))
+            lines.append(OCRLine(text: cand.string.trimmingCharacters(in: .whitespaces), boundingBox: box, confidence: cand.confidence, words: words(of: cand)))
         }
         return lines.filter { !$0.text.isEmpty }
+    }
+
+    /// Per-word boxes (whitespace-separated) via VNRecognizedText.boundingBox(for:); Vision's origin is bottom-left, flipped here to top-left.
+    private static func words(of cand: VNRecognizedText) -> [OCRWord] {
+        let s = cand.string
+        var out: [OCRWord] = []
+        var i = s.startIndex
+        while i < s.endIndex {
+            if s[i].isWhitespace { i = s.index(after: i); continue }
+            var j = i
+            while j < s.endIndex, !s[j].isWhitespace { j = s.index(after: j) }
+            if let b = (try? cand.boundingBox(for: i..<j))?.boundingBox {
+                out.append(OCRWord(text: String(s[i..<j]), box: CGRect(x: b.minX, y: 1 - b.maxY, width: b.width, height: b.height)))
+            }
+            i = j
+        }
+        return out
     }
 
     // MARK: Cleanup
@@ -196,7 +220,7 @@ enum OCRTextSource {
                 } else { text += " " + l.text }
             }
             let boxes = ls.map { $0.boundingBox }
-            return OCRParagraph(text: text, boundingBox: boxes.dropFirst().reduce(boxes[0]) { $0.union($1) }, lineBoxes: boxes)
+            return OCRParagraph(text: text, boundingBox: boxes.dropFirst().reduce(boxes[0]) { $0.union($1) }, lineBoxes: boxes, words: ls.flatMap { $0.words })
         }
     }
 

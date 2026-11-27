@@ -4,6 +4,15 @@ import ApplicationServices
 struct AXChunk {
     let text: String
     let frame: CGRect   // global screen coordinates, top-left origin
+    var parts: [AXPart] = []
+}
+
+/// One AX element's text inside a chunk; `el` is set only where kAXBoundsForRange may work.
+struct AXPart {
+    let el: AXUIElement?
+    let text: String
+    let offset: Int     // UTF-16 offset of `text` inside the element's own value (leading whitespace trimmed)
+    let frame: CGRect
 }
 
 enum AXTextSource {
@@ -143,7 +152,9 @@ enum AXTextSource {
         default: break
         }
         if let t = text?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty, let f {
-            out.append(AXChunk(text: t, frame: f))
+            let boundsOK = role == "AXStaticText" || role == "AXTextArea" || role == "AXTextField"
+            let off = boundsOK ? ((text ?? "") as NSString).range(of: t).location : 0
+            out.append(AXChunk(text: t, frame: f, parts: [AXPart(el: boundsOK ? el : nil, text: t, offset: max(0, off), frame: f)]))
             // Heading/link titles usually duplicate their static-text children; don't descend into them.
             if role == "AXHeading" || role == "AXLink" { return }
         }
@@ -160,12 +171,17 @@ enum AXTextSource {
         for c in chunks {
             if let last = out.last, abs(last.frame.midY - c.frame.midY) < min(last.frame.height, c.frame.height) / 2,
                c.frame.minX >= last.frame.minX {
-                out[out.count - 1] = AXChunk(text: last.text + " " + c.text, frame: last.frame.union(c.frame))
+                out[out.count - 1] = AXChunk(text: last.text + " " + c.text, frame: last.frame.union(c.frame), parts: last.parts + c.parts)
             } else {
                 out.append(c)
             }
         }
         return out
+    }
+
+    /// Flat word list (reading order) for the chunks; rects are resolved lazily per sentence via WordMapper.
+    static func words(of chunks: [AXChunk]) -> [SourceWord] {
+        chunks.flatMap { $0.parts.flatMap { WordMapper.sourceWords($0.text, offset: $0.offset, ax: $0.el, fallback: $0.frame) } }
     }
 
     // MARK: Helpers

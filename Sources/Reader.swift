@@ -11,9 +11,10 @@ struct ReadTarget {
 }
 
 /// Per-queued-sentence bookkeeping; `frame` (global screen coords) is kept for the later highlight overlay.
-struct ChunkMeta { let norm: String; let source: String; let chunk: Int; let frame: CGRect? }
+struct ChunkMeta { let norm: String; let source: String; let chunk: Int; let frame: CGRect?; var words: [SourceWord] = []; var win: CGRect = .zero }
 
-struct Chunk { var paras: [String]; var frames: [CGRect?]; var source: String }
+/// `words`/`win`: on-screen word boxes (or AX elements) and the window frame they were captured in, for word highlighting.
+struct Chunk { var paras: [String]; var frames: [CGRect?]; var source: String; var words: [SourceWord] = []; var win: CGRect = .zero }
 struct Fingerprint { var pixels: [UInt8]?; var text: String? }
 
 /// The reading engine: picks a text source per window, keeps the Speaker queue fed across pages, and follows the user.
@@ -30,7 +31,7 @@ final class Reader: ObservableObject {
     private var gen = 0
     private var target: ReadTarget?
     private var meta: [ChunkMeta] = []
-    private var chunkNo = 0, paraCounter = 0
+    private var chunkNo = 0, paraCounter = 0, onScreenChunk = 1
     private var carry: (text: String, para: Int, frame: CGRect?)?
     private var fetching = false, ended = false, ticking = false
     private var lastSource = "ax"
@@ -88,7 +89,7 @@ final class Reader: ObservableObject {
         }
     }
 
-    func cancel() { gen += 1; target = nil; timer?.invalidate(); timer = nil; fetching = false; readingApp = nil; pageNo = nil; Highlight.shared.set(frame: nil) }
+    func cancel() { gen += 1; target = nil; timer?.invalidate(); timer = nil; fetching = false; readingApp = nil; pageNo = nil; Highlight.shared.clear() }
 
     /// Surfaces a one-line problem in the popover status and the control bar caption.
     private func fail(_ msg: String) {
@@ -117,7 +118,7 @@ final class Reader: ObservableObject {
 
     private func begin(_ c: Chunk, fp: Fingerprint, useSaved: Bool) {
         guard let speaker, let t = target else { return }
-        meta = []; chunkNo = 1; paraCounter = 0; carry = nil; ended = false; fetching = false
+        meta = []; chunkNo = 1; onScreenChunk = 1; paraCounter = 0; carry = nil; ended = false; fetching = false
         lastSource = c.source; lastFP = fp
         var items = ingest(c, first: true).items
         if items.isEmpty, let cr = carry { items = [cr]; carry = nil; ended = true }   // single unterminated sentence
@@ -139,7 +140,7 @@ final class Reader: ObservableObject {
     }
 
     private func register(_ items: [(text: String, para: Int, frame: CGRect?)], _ c: Chunk) {
-        meta += items.map { ChunkMeta(norm: Reader.norm($0.text), source: c.source, chunk: chunkNo, frame: $0.frame) }
+        meta += items.map { ChunkMeta(norm: Reader.norm($0.text), source: c.source, chunk: chunkNo, frame: $0.frame, words: c.words, win: c.win) }
     }
 
     // MARK: Chunk processing (dedupe, paragraph numbering, cross-page sentence joining)
@@ -187,13 +188,16 @@ final class Reader: ObservableObject {
         let m = meta[i]
         appLog("spoken #\(i) src=\(m.source) chunk=\(m.chunk): \(text.prefix(70))")
         UserDefaults.standard.set(["s": text, "i": i], forKey: posKey(t))
-        Highlight.shared.set(frame: m.frame)
+        if !fetching && m.chunk == onScreenChunk {
+            Highlight.shared.begin(id: i, sentence: text, words: m.words, win: m.win, windowID: t.windowID, frame: m.frame)
+        } else { Highlight.shared.clear() }   // page is being turned / content on screen is not this sentence's page
         if !fetching && !ended && i >= meta.count - 2 { prefetch() }
     }
 
     private func prefetch() {
         guard let t0 = target else { return }
         fetching = true
+        Highlight.shared.clear()
         let g = gen, ocr = lastSource == "ocr"
         expectUntil = Date().addingTimeInterval(10)
         Task.detached {
@@ -221,6 +225,7 @@ final class Reader: ObservableObject {
         if pageNo != nil { pageNo = chunkNo }
         let r = ingest(c, first: false)
         if !r.novel { finishDocument("no new text after page turn (\(path))"); return }
+        onScreenChunk = chunkNo
         register(r.items, c)
         speaker.append(items: r.items.map { SpeakItem(text: $0.text, paragraph: $0.para) })
         appLog("chunk \(chunkNo) src=\(c.source) path=\(path): +\(r.items.count) sentences, deduped \(r.dropped)")
@@ -266,6 +271,7 @@ final class Reader: ObservableObject {
                 self.ticking = false
                 guard g == self.gen, !self.fetching, Date() >= self.expectUntil, let old, Reader.changed(old, fp) else { return }
                 appLog("user moved position: restarting from top of visible text")
+                Highlight.shared.clear()
                 self.speaker?.stopAfterCurrentWord { if g == self.gen { self.start(t, useSaved: false) } }
             }
         }
