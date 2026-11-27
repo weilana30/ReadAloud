@@ -141,6 +141,12 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         speak(at: currentIndex + 1)
     }
 
+    /// Jump by a number of sentences (clamped); used for the "previous paragraph" approximation.
+    func skip(by n: Int) {
+        guard !sentences.isEmpty else { return }
+        speak(at: min(sentences.count - 1, max(0, currentIndex + n)))
+    }
+
     func preview() {
         load(text: "Hello, this is a preview of the selected voice at the current speed.")
         play()

@@ -17,8 +17,16 @@ struct ReadAloudApp: App {
     init() {
         let s = Speaker()
         _speaker = StateObject(wrappedValue: s)
-        if CommandLine.arguments.contains("--debug-speak") {
-            DispatchQueue.main.async { s.load(text: sampleText); s.play() }
+        let args = CommandLine.arguments
+        ControlBarController.shared.attach(speaker: s)
+        if let i = args.firstIndex(of: "--render-bar"), i + 1 < args.count {
+            let path = args[i + 1]
+            DispatchQueue.main.async { s.load(text: sampleText); renderControlBar(path: path, speaker: s); exit(0) }
+        } else {
+            if args.contains("--show-bar") { DispatchQueue.main.async { ControlBarController.shared.show() } }
+            if args.contains("--debug-speak") {
+                DispatchQueue.main.async { s.load(text: sampleText); s.play(); ControlBarController.shared.show() }
+            }
         }
     }
 
@@ -34,6 +42,7 @@ struct ReadAloudApp: App {
 
 struct PopoverView: View {
     @ObservedObject var speaker: Speaker
+    @ObservedObject private var bar = ControlBarController.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -67,6 +76,9 @@ struct PopoverView: View {
             }
             .buttonStyle(.borderless)
             .imageScale(.large)
+
+            Button(bar.isVisible ? "Hide control bar" : "Show control bar") { bar.toggle() }
+                .controlSize(.small)
 
             HStack {
                 Button("Preview voice") { speaker.preview() }
