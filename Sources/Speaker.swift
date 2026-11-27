@@ -14,11 +14,42 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     @Published private(set) var currentWordRange: NSRange?   // within currentSentence
 
     @Published var voiceID: String { didSet { UserDefaults.standard.set(voiceID, forKey: Self.voiceKey); scheduleRestart() } }
-    @Published var speed: Double { didSet { UserDefaults.standard.set(speed, forKey: Self.speedKey); scheduleRestart() } }
+    @Published var speed: Double {
+        didSet {
+            UserDefaults.standard.set(speed, forKey: Self.speedKey)
+            #if KOKORO
+            if kokoroActive { kokoro.setRate(speed); log("speed -> \(String(format: "%.2f", speed))x (live, no resynthesis)"); return }
+            #endif
+            scheduleRestart()
+        }
+    }
 
     @Published private(set) var voices: [VoiceInfo] = []
     @Published private(set) var voiceGroups: [VoiceGroup] = []
     static let autoUpgradedKey = "autoUpgradedVoice"
+    static let autoUpgradedKokoroKey = "autoUpgradedKokoro"
+    #if KOKORO
+    /// True while the Kokoro backend (not AVSpeechSynthesizer) owns playback.
+    private var kokoroActive = false
+    private lazy var kokoro: KokoroPlayer = {
+        let k = KokoroPlayer()
+        k.count = { [unowned self] in self.sentences.count }
+        k.text = { [unowned self] in self.sentences[$0] }
+        k.paragraph = { [unowned self] in self.paragraphs[$0] }
+        k.onSentence = { [unowned self] in self.kokoroSentence($0) }
+        k.onWord = { [unowned self] i, r in
+            guard i == self.currentIndex else { return }
+            self.currentWordRange = r; self.onWord?(r); self.onWordAt?(i, r)
+            if self.pendingStop != nil { self.firePendingStop() }
+        }
+        k.onFinished = { [unowned self] in self.finish(); self.endedAtEnd = true; self.onQueueEnd?() }
+        k.onPreparing = { [unowned self] on in
+            if on { self.notice = "Preparing voice\u{2026}" } else if self.notice == "Preparing voice\u{2026}" { self.notice = nil }
+        }
+        k.onEngineReset = { [unowned self] in if self.isSpeaking && !self.isPaused { self.speak(at: self.currentIndex) } }
+        return k
+    }()
+    #endif
 
     private let synth = AVSpeechSynthesizer()
     private var sentences: [String] = []
@@ -110,6 +141,12 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         let top = VoiceCuration.top(sorted, selected: voiceID).map(VoiceCuration.label).joined(separator: ", ")
         log("voices (\(reason)): \(sorted.count) installed; curated: \(top)")
         let d = UserDefaults.standard
+        #if KOKORO
+        if KokoroEngine.isAvailable, !d.bool(forKey: Self.autoUpgradedKokoroKey) {
+            d.set(true, forKey: Self.autoUpgradedKokoroKey)
+            if let h = sorted.first(where: { $0.id == "kokoro:3" }) { voiceID = h.id; log("auto-selected Kokoro voice \(h.name) [\(h.quality)]") }
+        }
+        #endif
         if !d.bool(forKey: Self.autoUpgradedKey), let cur = sorted.first(where: { $0.id == voiceID }), cur.qualityRank < 2,
            let best = VoiceCuration.ranked(sorted).first, best.qualityRank >= 2 {
             d.set(true, forKey: Self.autoUpgradedKey)
@@ -153,7 +190,10 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         sentences += items.map(\.text)
         paragraphs += items.map(\.paragraph)
         sentenceCount = sentences.count
-        if endedAtEnd && !isPaused { speak(at: old) }
+        if endedAtEnd && !isPaused { speak(at: old); return }
+        #if KOKORO
+        if kokoroActive { kokoro.queueGrew() }
+        #endif
     }
 
     /// Back button: start of the current paragraph; if that start was just reached (< 2 s) or back was tapped again within 1.5 s, the previous paragraph.
@@ -214,6 +254,9 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
             notice = nil
             synth.continueSpeaking()
             isPaused = false
+            #if KOKORO
+            if kokoroActive { kokoro.resume(); return }
+            #endif
             if currentUtterance == nil { speak(at: currentIndex) }
         } else if !isSpeaking {
             speak(at: currentIndex >= sentences.count ? 0 : currentIndex)
@@ -222,6 +265,9 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
     func pause() {
         guard isSpeaking, !isPaused else { return }
+        #if KOKORO
+        if kokoroActive { kokoro.pause() }
+        #endif
         synth.pauseSpeaking(at: .word)
         isPaused = true
     }
@@ -242,6 +288,10 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
     private func stopCurrent() {
         currentUtterance = nil   // delegate ignores callbacks for utterances that are no longer current
+        #if KOKORO
+        if kokoroActive { kokoro.stop() }
+        kokoroActive = false
+        #endif
         synth.stopSpeaking(at: .immediate)
     }
 
@@ -249,6 +299,9 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         stopCurrent()
         if synth.isPaused { synth.continueSpeaking() }
         guard index < sentences.count else { finish(); return }
+        #if KOKORO
+        if KokoroEngine.isAvailable, let sid = KokoroEngine.sid(of: voiceID) { speakKokoro(at: index, sid: sid); return }
+        #endif
         if index == 0 || paragraphs[index - 1] != paragraphs[index] { paraStart = (paragraphs[index], Date()) }
         else if paragraphs[index] != paraStart.para { paraStart = (paragraphs[index], .distantPast) }
         // One utterance per run of sentences in the same paragraph (capped), so the voice keeps sentence-to-sentence prosody.
@@ -288,7 +341,11 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     /// Voice/speed changed while speaking: restart at the current sentence once the slider settles.
     private func scheduleRestart() {
         restartWork?.cancel()
-        guard isSpeaking, !isPaused, currentUtterance != nil else { return }
+        var live = currentUtterance != nil
+        #if KOKORO
+        live = live || kokoroActive
+        #endif
+        guard isSpeaking, !isPaused, live else { return }
         let gen = loadGeneration
         let w = DispatchWorkItem { [weak self] in
             guard let self, self.loadGeneration == gen, self.isSpeaking, !self.isPaused else { return }
@@ -303,7 +360,37 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         isPaused = false
         currentWordRange = nil
         currentUtterance = nil
+        #if KOKORO
+        kokoroActive = false
+        #endif
     }
+
+    #if KOKORO
+    /// Kokoro path of speak(at:): same state changes, but the sentence-start event fires when its audio actually begins.
+    private func speakKokoro(at index: Int, sid: Int) {
+        if index == 0 || paragraphs[index - 1] != paragraphs[index] { paraStart = (paragraphs[index], Date()) }
+        else if paragraphs[index] != paraStart.para { paraStart = (paragraphs[index], .distantPast) }
+        kokoroActive = true
+        currentIndex = index
+        endedAtEnd = false
+        currentSentence = sentences[index]
+        currentWordRange = nil
+        isSpeaking = true
+        isPaused = false
+        log("kokoro: start at sentence \(index + 1)/\(sentences.count) sid=\(sid)")
+        kokoro.start(at: index, sid: sid, rate: speed)
+    }
+
+    private func kokoroSentence(_ idx: Int) {
+        guard kokoroActive, idx < sentences.count else { return }
+        currentIndex = idx
+        currentSentence = sentences[idx]
+        currentWordRange = nil
+        if paragraphs[idx] != paraStart.para { paraStart = (paragraphs[idx], Date()) }
+        log("sentence \(idx + 1)/\(sentences.count): \(sentences[idx].prefix(60))")
+        onSentenceStart?(idx, sentences[idx])
+    }
+    #endif
 
     // MARK: AVSpeechSynthesizerDelegate
 

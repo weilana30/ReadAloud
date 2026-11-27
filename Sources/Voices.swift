@@ -7,7 +7,7 @@ enum VoiceCuration {
         "Superstar", "Trinoids", "Whisper", "Wobble", "Zarvox", "Junior", "Ralph", "Kathy", "Fred",
         "Flo", "Grandma", "Grandpa", "Eddy", "Reed", "Rocko", "Sandy", "Shelley"]
     static let localeOrder = ["en-US", "en-GB", "en-AU", "en-IE", "en-ZA", "en-IN"]
-    static let preferredNames = ["Ava", "Zoe", "Evan", "Nathan", "Joelle", "Noelle", "Tom", "Allison", "Susan", "Samantha", "Alex",
+    static let preferredNames = ["Heart", "Bella", "Michael", "Emma", "Ava", "Zoe", "Evan", "Nathan", "Joelle", "Noelle", "Tom", "Allison", "Susan", "Samantha", "Alex",
                                  "Daniel", "Karen", "Moira", "Serena", "Kate", "Oliver", "Jamie", "Matilda", "Lee"]
 
     /// "Ava (Premium)" -> "Ava"

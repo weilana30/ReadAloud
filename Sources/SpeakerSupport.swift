@@ -20,10 +20,16 @@ struct SpeakItem { let text: String; let paragraph: Int }
 
 extension Speaker {
     static func installedVoices() -> [VoiceInfo] {
-        AVSpeechSynthesisVoice.speechVoices().map { v in
+        var out = AVSpeechSynthesisVoice.speechVoices().map { v in
             VoiceInfo(id: v.identifier, name: v.name, language: v.language,
                       quality: Self.qualityLabel(v.quality), qualityRank: v.quality.rawValue)
         }
+        #if KOKORO
+        if KokoroEngine.isAvailable {   // on-device neural voices, ranked above every Apple quality tier
+            out += KokoroEngine.voices.map { VoiceInfo(id: "kokoro:\($0.id)", name: $0.name, language: $0.id == 21 ? "en-GB" : "en-US", quality: "Natural", qualityRank: 4) }
+        }
+        #endif
+        return out
     }
 
     static func qualityLabel(_ q: AVSpeechSynthesisVoiceQuality) -> String {

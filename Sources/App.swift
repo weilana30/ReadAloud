@@ -45,11 +45,18 @@ struct ReadAloudApp: App {
                 }
             }
         }
-        // Debug: --debug-nav "n@1,p@4" taps next/previous paragraph at those seconds.
+        // Debug: --debug-nav "n@1,p@4,t@6" taps next/previous paragraph (t = play/pause) at those seconds.
         if let i = args.firstIndex(of: "--debug-nav"), i + 1 < args.count {
             for step in args[i + 1].split(separator: ",") {
                 let a = step.split(separator: "@"); guard a.count == 2, let at = Double(a[1]) else { continue }
-                DispatchQueue.main.asyncAfter(deadline: .now() + at) { appLog("debug-nav: \(a[0])"); a[0] == "n" ? s.nextParagraph() : s.previousParagraph() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + at) { appLog("debug-nav: \(a[0])"); switch a[0] { case "n": s.nextParagraph(); case "t": s.togglePlayPause(); default: s.previousParagraph() } }
+            }
+        }
+        // Debug: --debug-speed "1.5@4,1@9" sets the playback speed at those seconds.
+        if let i = args.firstIndex(of: "--debug-speed"), i + 1 < args.count {
+            for step in args[i + 1].split(separator: ",") {
+                let a = step.split(separator: "@"); guard a.count == 2, let v = Double(a[0]), let at = Double(a[1]) else { continue }
+                DispatchQueue.main.asyncAfter(deadline: .now() + at) { appLog("debug-speed: \(v)"); s.speed = v }
             }
         }
         if args.contains("--render-book") { Reader.shared.debugForceBook() }

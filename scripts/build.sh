@@ -14,10 +14,32 @@ mkdir -p "$CONTENTS/MacOS"
 
 MODULE_CACHE="${TMPDIR:-/tmp}/readaloud-swift-modules"
 mkdir -p "$MODULE_CACHE"
+# Optional on-device Kokoro voice: enabled only when scripts/fetch-kokoro.sh has populated Vendor/kokoro.
+KOKORO="$ROOT/Vendor/kokoro"
+KOKORO_FLAGS=()
+if [ -f "$KOKORO/lib/libsherpa-onnx-c-api.dylib" ] && [ -f "$KOKORO/model/model.int8.onnx" ]; then
+  KOKORO_FLAGS=(-D KOKORO -import-objc-header "$ROOT/Sources/Kokoro/bridge.h" -Xcc -I"$KOKORO/include"
+    -L "$KOKORO/lib" -lsherpa-onnx-c-api -Xlinker -rpath -Xlinker @executable_path/../Frameworks)
+  echo "Kokoro: enabled"
+else
+  echo "Kokoro: Vendor/kokoro not found (run scripts/fetch-kokoro.sh to enable); building without it"
+fi
+
 swiftc -O -parse-as-library -target arm64-apple-macos14.0 \
   -module-cache-path "$MODULE_CACHE" \
-  "$ROOT"/Sources/*.swift "${FRAMEWORKS[@]}" \
+  "$ROOT"/Sources/*.swift "${FRAMEWORKS[@]}" ${KOKORO_FLAGS[@]+"${KOKORO_FLAGS[@]}"} \
   -o "$CONTENTS/MacOS/ReadAloud"
+
+SIGN_ID="-"
+if security find-identity -p codesigning | grep -q "\"$SIGN_NAME\""; then SIGN_ID="$SIGN_NAME"; fi
+
+if [ ${#KOKORO_FLAGS[@]} -gt 0 ]; then
+  mkdir -p "$CONTENTS/Frameworks" "$CONTENTS/Resources/kokoro"
+  cp "$KOKORO"/lib/libsherpa-onnx-c-api.dylib "$KOKORO"/lib/libonnxruntime.dylib "$CONTENTS/Frameworks/"
+  cp -R "$KOKORO"/model/. "$CONTENTS/Resources/kokoro/"
+  # Nested code first, then the app.
+  codesign --force -s "$SIGN_ID" "$CONTENTS"/Frameworks/*.dylib
+fi
 
 cat > "$CONTENTS/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -36,10 +58,6 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
 </dict></plist>
 PLIST
 
-if security find-identity -p codesigning | grep -q "\"$SIGN_NAME\""; then
-  codesign --force --deep -s "$SIGN_NAME" "$APP"
-else
-  codesign --force --deep -s - "$APP"
-fi
+codesign --force --deep -s "$SIGN_ID" "$APP"
 codesign --verify --strict "$APP"
 echo "Built $APP"
