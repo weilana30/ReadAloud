@@ -36,7 +36,7 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
 </dict></plist>
 PLIST
 
-if security find-identity -v -p codesigning | grep -q "\"$SIGN_NAME\""; then
+if security find-identity -p codesigning | grep -q "\"$SIGN_NAME\""; then
   codesign --force --deep -s "$SIGN_NAME" "$APP"
 else
   codesign --force --deep -s - "$APP"
