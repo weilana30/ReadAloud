@@ -1,0 +1,15 @@
+Layer-wise Dynamics of Representation Learning
+
+Jane Smith and Robert Chen, Department of Computer Science
+
+Neural networks trained on large corpora often exhibit surprising generalization. In this paper we study how representation geometry changes during training, and we show that early layers converge much faster than later ones.
+
+In the second section below, our central experiment compares three optimizers across twelve datasets. Each run was repeated five times with different random seeds, and we report the mean and standard deviation of the final validation accuracy.
+
+Prior work has focused on the loss landscape, but relatively little attention has been paid to the intermediate activations. We argue that these activations carry most of the useful information about learning dynamics.
+
+We begin by describing the model architecture. The network has six convolutional blocks followed by two fully connected layers, and every block uses batch normalization and a rectified linear activation.
+
+Training proceeds for one hundred epochs with a cosine learning rate schedule. We found that a small amount of weight decay was important for stable results, particularly on the smaller datasets in our collection.
+
+Finally, we discuss limitations. Our analysis assumes fixed data augmentation, and it is unclear whether the same trends hold for much larger models or for tasks outside of image classification.
