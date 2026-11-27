@@ -2,23 +2,6 @@ import AVFoundation
 import NaturalLanguage
 import os
 
-struct VoiceInfo: Identifiable {
-    let id: String
-    let name: String
-    let language: String      // e.g. "en-US"
-    let quality: String       // Default / Enhanced / Premium
-    let qualityRank: Int
-}
-
-struct VoiceGroup: Identifiable {
-    let language: String
-    let title: String
-    let voices: [VoiceInfo]
-    var id: String { language }
-}
-
-struct SpeakItem { let text: String; let paragraph: Int }
-
 final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     static let voiceKey = "voiceIdentifier"
     static let speedKey = "speed"
@@ -30,8 +13,8 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     @Published private(set) var currentSentence = ""
     @Published private(set) var currentWordRange: NSRange?   // within currentSentence
 
-    @Published var voiceID: String { didSet { UserDefaults.standard.set(voiceID, forKey: Self.voiceKey) } }
-    @Published var speed: Double { didSet { UserDefaults.standard.set(speed, forKey: Self.speedKey) } }
+    @Published var voiceID: String { didSet { UserDefaults.standard.set(voiceID, forKey: Self.voiceKey); scheduleRestart() } }
+    @Published var speed: Double { didSet { UserDefaults.standard.set(speed, forKey: Self.speedKey); scheduleRestart() } }
 
     @Published private(set) var voices: [VoiceInfo] = []
     @Published private(set) var voiceGroups: [VoiceGroup] = []
@@ -57,6 +40,11 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     /// Called (main thread) when the queue has played to its end (no more sentences to speak).
     var onQueueEnd: (() -> Void)?
     private var currentUtterance: AVSpeechUtterance?
+    /// Sentences covered by the current utterance (segStart..<segEnd) and each one's UTF-16 offset inside the utterance string.
+    private var segStart = 0, segEnd = 0
+    private var segOffsets: [Int] = []
+    private static let maxUtteranceChars = 600
+    private var restartWork: DispatchWorkItem?
     private let logger = Logger(subsystem: "com.andrewweiland.readaloud", category: "speaker")
     private let logURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Logs/ReadAloud.log")
@@ -99,13 +87,6 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         }
     }
 
-    private static func installedVoices() -> [VoiceInfo] {
-        AVSpeechSynthesisVoice.speechVoices().map { v in
-            VoiceInfo(id: v.identifier, name: v.name, language: v.language,
-                      quality: Self.qualityLabel(v.quality), qualityRank: v.quality.rawValue)
-        }
-    }
-
     /// Re-reads the installed voices (new downloads show up without relaunching) and, once, upgrades a Standard saved voice to the best natural one.
     func reloadVoices(reason: String) {
         let all = Self.installedVoices()
@@ -137,27 +118,7 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         }
     }
 
-    private static func qualityLabel(_ q: AVSpeechSynthesisVoiceQuality) -> String {
-        switch q {
-        case .premium: return "Premium"
-        case .enhanced: return "Enhanced"
-        default: return "Default"
-        }
-    }
-
     // MARK: Loading and transport
-
-    static func split(_ text: String) -> [String] {
-        let tokenizer = NLTokenizer(unit: .sentence)
-        tokenizer.string = text
-        var out: [String] = []
-        tokenizer.enumerateTokens(in: text.startIndex..<text.endIndex) { range, _ in
-            let s = text[range].trimmingCharacters(in: .whitespacesAndNewlines)
-            if !s.isEmpty { out.append(s) }
-            return true
-        }
-        return out
-    }
 
     func load(text: String) {
         var items: [SpeakItem] = []
@@ -253,6 +214,7 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
             notice = nil
             synth.continueSpeaking()
             isPaused = false
+            if currentUtterance == nil { speak(at: currentIndex) }
         } else if !isSpeaking {
             speak(at: currentIndex >= sentences.count ? 0 : currentIndex)
         }
@@ -260,7 +222,7 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
     func pause() {
         guard isSpeaking, !isPaused else { return }
-        synth.pauseSpeaking(at: .immediate)
+        synth.pauseSpeaking(at: .word)
         isPaused = true
     }
 
@@ -289,10 +251,27 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         guard index < sentences.count else { finish(); return }
         if index == 0 || paragraphs[index - 1] != paragraphs[index] { paraStart = (paragraphs[index], Date()) }
         else if paragraphs[index] != paraStart.para { paraStart = (paragraphs[index], .distantPast) }
+        // One utterance per run of sentences in the same paragraph (capped), so the voice keeps sentence-to-sentence prosody.
+        var end = index + 1, total = sentences[index].utf16.count
+        while end < sentences.count, paragraphs[end] == paragraphs[index],
+              total + 1 + sentences[end].utf16.count <= Self.maxUtteranceChars {
+            total += 1 + sentences[end].utf16.count; end += 1
+        }
+        segStart = index; segEnd = end; segOffsets = []
+        var joined = ""
+        var off = 0
+        for k in index..<end {
+            segOffsets.append(off)
+            let t = Self.speakable(sentences[k])
+            joined += (k > index ? " " : "") + t
+            off += t.utf16.count + 1
+        }
         let text = sentences[index]
-        let u = AVSpeechUtterance(string: text)
+        let u = AVSpeechUtterance(string: joined)
         u.voice = AVSpeechSynthesisVoice(identifier: voiceID)
         u.rate = Self.rate(forSpeed: speed)
+        u.preUtteranceDelay = 0
+        u.postUtteranceDelay = 0.15
         currentUtterance = u
         currentIndex = index
         endedAtEnd = false
@@ -300,9 +279,23 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         currentWordRange = nil
         isSpeaking = true
         isPaused = false
+        log("utterance: sentences \(index + 1)\u{2013}\(end) (\(joined.utf16.count) chars)")
         log("sentence \(index + 1)/\(sentences.count): \(text.prefix(60))")
         synth.speak(u)
         onSentenceStart?(index, text)
+    }
+
+    /// Voice/speed changed while speaking: restart at the current sentence once the slider settles.
+    private func scheduleRestart() {
+        restartWork?.cancel()
+        guard isSpeaking, !isPaused, currentUtterance != nil else { return }
+        let gen = loadGeneration
+        let w = DispatchWorkItem { [weak self] in
+            guard let self, self.loadGeneration == gen, self.isSpeaking, !self.isPaused else { return }
+            self.speak(at: self.currentIndex)
+        }
+        restartWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: w)
     }
 
     private func finish() {
@@ -312,22 +305,28 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         currentUtterance = nil
     }
 
-    /// 1.0x = Default rate; above 1 scales linearly toward Max (reached at 2.5x), below 1 linearly toward the midpoint of Min and Default at 0.5x (Min itself is unusably slow).
-    static func rate(forSpeed m: Double) -> Float {
-        let d = Double(AVSpeechUtteranceDefaultSpeechRate), mx = Double(AVSpeechUtteranceMaximumSpeechRate)
-        let mn = Double(AVSpeechUtteranceMinimumSpeechRate)
-        let r = m >= 1 ? d + (mx - d) * (m - 1) / 1.5 : d - (d - (mn + d) / 2) * (1 - m) / 0.5
-        return Float(min(mx, max(mn, r)))
-    }
-
     // MARK: AVSpeechSynthesizerDelegate
 
     func speechSynthesizer(_ s: AVSpeechSynthesizer, willSpeakRangeOfSpeechString range: NSRange, utterance: AVSpeechUtterance) {
         DispatchQueue.main.async {
-            guard utterance === self.currentUtterance else { return }
-            self.currentWordRange = range
-            self.onWord?(range)
-            self.onWordAt?(self.currentIndex, range)
+            guard utterance === self.currentUtterance, !self.segOffsets.isEmpty else { return }
+            var k = 0
+            while k + 1 < self.segOffsets.count && self.segOffsets[k + 1] <= range.location { k += 1 }
+            let idx = self.segStart + k
+            if idx != self.currentIndex {
+                self.currentIndex = idx
+                self.currentSentence = self.sentences[idx]
+                self.currentWordRange = nil
+                if self.paragraphs[idx] != self.paraStart.para { self.paraStart = (self.paragraphs[idx], Date()) }
+                self.log("sentence \(idx + 1)/\(self.sentences.count): \(self.sentences[idx].prefix(60))")
+                self.onSentenceStart?(idx, self.sentences[idx])
+            }
+            let loc = max(0, range.location - self.segOffsets[k])
+            let len = min(range.length, max(0, self.sentences[idx].utf16.count - loc))
+            let r = NSRange(location: loc, length: len)
+            self.currentWordRange = r
+            self.onWord?(r)
+            self.onWordAt?(idx, r)
             if self.pendingStop != nil { self.firePendingStop() }
         }
     }
@@ -335,7 +334,7 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     func speechSynthesizer(_ s: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
         DispatchQueue.main.async {
             guard utterance === self.currentUtterance else { return }
-            let next = self.currentIndex + 1
+            let next = self.segEnd
             if next < self.sentences.count { self.speak(at: next) } else { self.finish(); self.endedAtEnd = true; self.onQueueEnd?() }
         }
     }
