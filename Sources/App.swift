@@ -16,6 +16,8 @@ struct ReadAloudApp: App {
     @StateObject private var speaker: Speaker
 
     init() {
+        _ = OCRTextSource.runDebugIfRequested()   // exits the process when a debug arg is present; must run before UI
+        // M4b: call `_ = WindowPicker.runDebugIfRequested()` here once it exists.
         let s = Speaker()
         _speaker = StateObject(wrappedValue: s)
         let args = CommandLine.arguments
@@ -24,6 +26,10 @@ struct ReadAloudApp: App {
         Reader.shared.speaker = s
         HotKeys.shared.register()
         appLog("launch: AXIsProcessTrusted=\(AXTextSource.isTrusted(prompt: false)) screenRecording=\(CGPreflightScreenCaptureAccess())")
+        if let i = args.firstIndex(of: "--read-app"), i + 1 < args.count {
+            let name = args[i + 1]
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { Reader.shared.readApp(named: name) }
+        }
         if args.contains("--dump-selection") {
             DispatchQueue.global().asyncAfter(deadline: .now() + 3) {
                 let t = AXTextSource.selectedText()
@@ -69,34 +75,6 @@ func appLog(_ m: String) {
     let line = "\(ISO8601DateFormatter().string(from: Date())) \(m)\n"
     guard let d = line.data(using: .utf8) else { return }
     if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(d); try? h.close() } else { try? d.write(to: url) }
-}
-
-/// Read selection / read visible window logic, shared by the hotkey and the popover button.
-final class Reader {
-    static let shared = Reader()
-    weak var speaker: Speaker?
-
-    func readSelection() {
-        guard let speaker else { return }
-        DispatchQueue.global(qos: .userInitiated).async {
-            var text = AXTextSource.selectedText()
-            var source = "selection"
-            if text == nil, let app = AXTextSource.targetApp() {
-                let chunks = AXTextSource.visibleText(pid: app.processIdentifier, windowTitle: nil, windowFrame: nil)
-                if !chunks.isEmpty { text = chunks.map(\.text).joined(separator: "\n"); source = "visible text" }
-            }
-            DispatchQueue.main.async {
-                if let text {
-                    appLog("read \(source): \(text.count) chars")
-                    speaker.load(text: text); speaker.play(); ControlBarController.shared.show()
-                } else {
-                    // TODO(M4): fall back to OCR of the frontmost window (OCRTextSource) when AX exposes nothing.
-                    speaker.statusMessage = "Nothing to read here"
-                    appLog("read: nothing found (trusted=\(AXTextSource.isTrusted(prompt: false)))")
-                }
-            }
-        }
-    }
 }
 
 /// Global hotkeys via Carbon. Read selection: ⌥⎋. Play/pause: ⌃⌥Space (⌥⇧Space is easily hit while typing).
@@ -164,6 +142,7 @@ struct PopoverView: View {
     @StateObject private var perms = PermissionsModel()
     @ObservedObject var speaker: Speaker
     @ObservedObject private var bar = ControlBarController.shared
+    @ObservedObject private var reader = Reader.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -200,6 +179,12 @@ struct PopoverView: View {
 
             Button("Read selection  (⌥⎋)") { Reader.shared.readSelection() }
                 .controlSize(.small)
+            Button("Read a window…") { Reader.shared.readWindowPicker() }
+                .controlSize(.small)
+            ForEach(reader.quickApps, id: \.windowID) { w in
+                Button("Read \(w.appName)") { Reader.shared.read(picked: w) }
+                    .controlSize(.small)
+            }
 
             if !perms.accessibility || !perms.screenRecording {
                 Divider()
@@ -231,7 +216,7 @@ struct PopoverView: View {
         }
         .padding(12)
         .frame(width: 300)
-        .onAppear { perms.startPolling() }
+        .onAppear { perms.startPolling(); reader.refreshQuickApps() }
         .onDisappear { perms.stopPolling() }
     }
 }

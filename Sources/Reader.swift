@@ -1,0 +1,265 @@
+import AppKit
+import ApplicationServices
+
+struct ReadTarget {
+    let pid: pid_t
+    let appName: String
+    let bundleID: String?
+    var title: String?
+    let windowID: CGWindowID
+    var frame: CGRect
+}
+
+/// Per-queued-sentence bookkeeping; `frame` (global screen coords) is kept for the later highlight overlay.
+struct ChunkMeta { let norm: String; let source: String; let chunk: Int; let frame: CGRect? }
+
+struct Chunk { var paras: [String]; var frames: [CGRect?]; var source: String }
+struct Fingerprint { var pixels: [UInt8]?; var text: String? }
+
+/// The reading engine: picks a text source per window, keeps the Speaker queue fed across pages, and follows the user.
+final class Reader: ObservableObject {
+    static let shared = Reader()
+    static let kindleIDs: Set<String> = ["com.amazon.Lassen"]
+
+    weak var speaker: Speaker? { didSet { hookSpeaker() } }
+    @Published private(set) var quickApps: [PickedWindow] = []
+
+    private var gen = 0
+    private var target: ReadTarget?
+    private var meta: [ChunkMeta] = []
+    private var chunkNo = 0, paraCounter = 0
+    private var carry: (text: String, para: Int, frame: CGRect?)?
+    private var fetching = false, ended = false, ticking = false
+    private var lastSource = "ax"
+    private var expectUntil = Date.distantPast
+    private var lastFP: Fingerprint?
+    private var speakerGen = -1
+    private var lastSel: String?
+    private var timer: Timer?
+    private var hooked = false
+
+    // MARK: Entry points
+
+    func readSelection() {
+        guard let speaker else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let sel = AXTextSource.selectedText()
+            let app = AXTextSource.targetApp()
+            let t = app.flatMap { Reader.windowForApp(pid: $0.processIdentifier, name: $0.localizedName ?? "", bundle: $0.bundleIdentifier) }
+            DispatchQueue.main.async {
+                if let sel {
+                    self.cancel()
+                    appLog("read selection: \(sel.count) chars")
+                    speaker.load(text: sel); speaker.play(); ControlBarController.shared.show()
+                } else if let t { self.start(t, useSaved: true) }
+                else { speaker.statusMessage = "Nothing to read here"; appLog("read: no target window") }
+            }
+        }
+    }
+
+    func readWindowPicker() {
+        WindowPicker.shared.present { [weak self] w in if let w { self?.read(picked: w) } }
+    }
+
+    func read(picked w: PickedWindow) {
+        start(ReadTarget(pid: w.pid, appName: w.appName, bundleID: w.bundleID, title: w.title, windowID: w.windowID, frame: w.frame), useSaved: true)
+    }
+
+    /// Debug: `--read-app "Preview"` or `--read-app "Preview:doc title"` (window title substring).
+    func readApp(named spec: String) {
+        let parts = spec.split(separator: ":", maxSplits: 1).map(String.init)
+        let name = parts[0]
+        guard let app = NSWorkspace.shared.runningApplications.first(where: { $0.localizedName == name }),
+              let t = Reader.windowForApp(pid: app.processIdentifier, name: name, bundle: app.bundleIdentifier, titleContains: parts.count > 1 ? parts[1] : nil) else {
+            appLog("read-app: no window for \(name)"); return
+        }
+        start(t, useSaved: true)
+    }
+
+    func refreshQuickApps() {
+        quickApps = NSWorkspace.shared.runningApplications.compactMap { app in
+            guard app.activationPolicy == .regular, let b = app.bundleIdentifier else { return nil }
+            if let p = WindowPicker.shared.lastPicked(bundleID: b) { return p }
+            guard Reader.kindleIDs.contains(b), let t = Reader.windowForApp(pid: app.processIdentifier, name: app.localizedName ?? "Kindle", bundle: b) else { return nil }
+            return PickedWindow(windowID: t.windowID, pid: t.pid, appName: t.appName, bundleID: b, title: t.title, frame: t.frame)
+        }
+    }
+
+    func cancel() { gen += 1; target = nil; timer?.invalidate(); timer = nil; fetching = false }
+
+    // MARK: Session
+
+    private func start(_ t0: ReadTarget, useSaved: Bool) {
+        cancel()
+        let g = gen
+        target = t0
+        speaker?.statusMessage = "Reading \(t0.appName)…"
+        Task.detached {
+            guard let t = Reader.currentWindow(t0), let c = await Reader.fetchChunk(t) else {
+                DispatchQueue.main.async { if g == self.gen { self.target = nil; self.speaker?.statusMessage = "Nothing to read here"; appLog("read: nothing found in \(t0.appName)") } }
+                return
+            }
+            let fp = await Reader.fingerprint(t, source: c.source)
+            DispatchQueue.main.async { if g == self.gen { self.target = t; self.begin(c, fp: fp, useSaved: useSaved) } }
+        }
+    }
+
+    private func begin(_ c: Chunk, fp: Fingerprint, useSaved: Bool) {
+        guard let speaker, let t = target else { return }
+        meta = []; chunkNo = 1; paraCounter = 0; carry = nil; ended = false; fetching = false
+        lastSource = c.source; lastFP = fp
+        var items = ingest(c, first: true).items
+        if items.isEmpty, let cr = carry { items = [cr]; carry = nil; ended = true }   // single unterminated sentence
+        guard !items.isEmpty else { speaker.statusMessage = "Nothing to read here"; return }
+        if useSaved, let saved = UserDefaults.standard.dictionary(forKey: posKey(t)), let s = saved["s"] as? String,
+           let i = items.firstIndex(where: { Reader.norm($0.text) == Reader.norm(s) }), i > 0 {
+            appLog("resume: starting at saved sentence #\(i) of visible text")
+            items.removeFirst(i)
+        }
+        meta = []; register(items, c)
+        speaker.load(items: items.map { SpeakItem(text: $0.text, paragraph: $0.para) })
+        speakerGen = speaker.loadGeneration
+        lastSel = Reader.axSelection(pid: t.pid)
+        appLog("reading \(t.appName) '\(t.title ?? "")' source=\(c.source) chunk=1 sentences=\(items.count)")
+        speaker.play(); ControlBarController.shared.show()
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
+    }
+
+    private func register(_ items: [(text: String, para: Int, frame: CGRect?)], _ c: Chunk) {
+        meta += items.map { ChunkMeta(norm: Reader.norm($0.text), source: c.source, chunk: chunkNo, frame: $0.frame) }
+    }
+
+    // MARK: Chunk processing (dedupe, paragraph numbering, cross-page sentence joining)
+
+    static func norm(_ s: String) -> String { String(s.lowercased().filter { $0.isLetter || $0.isNumber }) }
+    private static let terminals = Set(".!?…\"”’)»")
+
+    /// `novel` is false when nothing new remained after removing the overlap with what was already queued.
+    private func ingest(_ c: Chunk, first: Bool) -> (items: [(text: String, para: Int, frame: CGRect?)], novel: Bool, dropped: Int) {
+        var s: [(text: String, para: Int, frame: CGRect?)] = []
+        for (i, p) in c.paras.enumerated() {
+            for sent in Speaker.split(p) { s.append((sent, paraCounter + i, c.frames[i])) }
+        }
+        var dropped = 0
+        if !first {
+            let q = meta.suffix(60).map(\.norm), n = s.map { Reader.norm($0.text) }
+            for k in stride(from: min(q.count, n.count), through: 1, by: -1) where Array(q.suffix(k)) == Array(n.prefix(k)) {
+                dropped = k; break
+            }
+            s.removeFirst(dropped)
+        }
+        let novel = !s.isEmpty
+        if let cr = carry, novel {
+            if Reader.norm(s[0].text).hasPrefix(Reader.norm(cr.text)) { /* AX overlap: s[0] is the full sentence */ }
+            else { s[0].text = cr.text + " " + s[0].text; s[0].frame = cr.frame ?? s[0].frame }
+            carry = nil
+        }
+        paraCounter += c.paras.count
+        if let last = s.last, let ch = last.text.last, !Reader.terminals.contains(ch) { carry = last; s.removeLast() }
+        return (s, novel, dropped)
+    }
+
+    // MARK: Prefetch / page turning
+
+    private func sentenceStarted(_ i: Int, _ text: String) {
+        guard let speaker, speaker.loadGeneration == speakerGen, i < meta.count, let t = target else { return }
+        let m = meta[i]
+        appLog("spoken #\(i) src=\(m.source) chunk=\(m.chunk): \(text.prefix(70))")
+        UserDefaults.standard.set(["s": text, "i": i], forKey: posKey(t))
+        if !fetching && !ended && i >= meta.count - 2 { prefetch() }
+    }
+
+    private func prefetch() {
+        guard let t0 = target else { return }
+        fetching = true
+        let g = gen, ocr = lastSource == "ocr"
+        expectUntil = Date().addingTimeInterval(10)
+        Task.detached {
+            guard let t = Reader.currentWindow(t0) else { DispatchQueue.main.async { self.windowGone() }; return }
+            let path: String
+            if ProcessInfo.processInfo.environment["READALOUD_FAKE_PAGES"] != nil { path = "fake" }
+            else if ocr { path = await Reader.turnOCRPage(t) } else { Reader.postKey(Reader.pageKey(t), pid: t.pid); try? await Task.sleep(nanoseconds: 300_000_000); path = "ax-key" }
+            let c = await Reader.fetchChunk(t)
+            let fp = await Reader.fingerprint(t, source: c?.source ?? "ocr")
+            DispatchQueue.main.async {
+                guard g == self.gen else { return }
+                self.fetching = false; self.expectUntil = Date().addingTimeInterval(2); self.lastFP = fp
+                self.append(c, path: path)
+            }
+        }
+    }
+
+    private func append(_ c: Chunk?, path: String) {
+        guard let speaker else { return }
+        guard let c else { finishDocument("fetch failed"); return }
+        chunkNo += 1; lastSource = c.source
+        let r = ingest(c, first: false)
+        if !r.novel { finishDocument("no new text after page turn (\(path))"); return }
+        register(r.items, c)
+        speaker.append(items: r.items.map { SpeakItem(text: $0.text, paragraph: $0.para) })
+        appLog("chunk \(chunkNo) src=\(c.source) path=\(path): +\(r.items.count) sentences, deduped \(r.dropped)")
+        if r.items.isEmpty { prefetch() }
+    }
+
+    private func finishDocument(_ why: String) {
+        ended = true
+        appLog("end of document: \(why)")
+        if let cr = carry, let speaker {
+            carry = nil
+            meta.append(ChunkMeta(norm: Reader.norm(cr.text), source: lastSource, chunk: chunkNo, frame: cr.frame))
+            speaker.append(items: [SpeakItem(text: cr.text, paragraph: cr.para)])
+        }
+    }
+
+    private func windowGone() {
+        fetching = false
+        guard let speaker, !speaker.isPaused else { return }
+        appLog("window closed: pausing"); speaker.pause()
+    }
+
+    // MARK: Following the user, auto-pause
+
+    private func tick() {
+        guard let speaker, let t = target, !fetching, !ticking else { return }
+        if speaker.loadGeneration != speakerGen { cancel(); return }
+        guard Reader.currentWindow(t) != nil else { windowGone(); return }
+        guard speaker.isSpeaking, !speaker.isPaused else { return }
+        if let sel = Reader.axSelection(pid: t.pid) {
+            if sel != lastSel {
+                lastSel = sel
+                appLog("user selected new text: jumping to selection (\(sel.count) chars)")
+                cancel(); speaker.load(text: sel); speaker.play(); return
+            }
+        } else { lastSel = nil }
+        guard Date() >= expectUntil else { return }
+        ticking = true
+        let g = gen, src = lastSource, old = lastFP
+        Task.detached {
+            let fp = await Reader.fingerprint(t, source: src)
+            DispatchQueue.main.async {
+                self.ticking = false
+                guard g == self.gen, !self.fetching, Date() >= self.expectUntil, let old, Reader.changed(old, fp) else { return }
+                appLog("user moved position: restarting from top of visible text")
+                self.speaker?.stopAfterCurrentWord { if g == self.gen { self.start(t, useSaved: false) } }
+            }
+        }
+    }
+
+    private func hookSpeaker() {
+        guard let speaker, !hooked else { return }
+        hooked = true
+        speaker.onSentenceStart = { [weak self] i, t in self?.sentenceStarted(i, t) }
+        let pause = { [weak self] (why: String) in
+            guard let sp = self?.speaker, sp.isSpeaking, !sp.isPaused else { return }
+            appLog("auto-pause: \(why)"); sp.pause()
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] n in
+            if let a = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication, a.processIdentifier == self?.target?.pid { pause("app quit") }
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { _ in pause("sleep") }
+        DistributedNotificationCenter.default().addObserver(forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { _ in pause("screen locked") }
+    }
+
+    private func posKey(_ t: ReadTarget) -> String { "pos|\(t.bundleID ?? t.appName)|\(t.title ?? "")" }
+}

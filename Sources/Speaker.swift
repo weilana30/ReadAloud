@@ -17,6 +17,8 @@ struct VoiceGroup: Identifiable {
     var id: String { language }
 }
 
+struct SpeakItem { let text: String; let paragraph: Int }
+
 final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     static let voiceKey = "voiceIdentifier"
     static let speedKey = "speed"
@@ -36,6 +38,13 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
     private let synth = AVSpeechSynthesizer()
     private var sentences: [String] = []
+    private var paragraphs: [Int] = []          // paragraph index per sentence
+    private var endedAtEnd = false              // queue ran dry; append() resumes playback
+    private var pendingStop: (() -> Void)?
+    /// Bumped on every load; lets Reader notice that someone else replaced the queue.
+    private(set) var loadGeneration = 0
+    /// Called (main thread) whenever a sentence starts being spoken.
+    var onSentenceStart: ((Int, String) -> Void)?
     private var currentUtterance: AVSpeechUtterance?
     private let logger = Logger(subsystem: "com.andrewweiland.readaloud", category: "speaker")
     private let logURL = FileManager.default.homeDirectoryForCurrentUser
@@ -101,9 +110,7 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
     // MARK: Loading and transport
 
-    func load(text: String) {
-        stopCurrent()
-        statusMessage = nil
+    static func split(_ text: String) -> [String] {
         let tokenizer = NLTokenizer(unit: .sentence)
         tokenizer.string = text
         var out: [String] = []
@@ -112,13 +119,67 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
             if !s.isEmpty { out.append(s) }
             return true
         }
-        sentences = out
-        sentenceCount = out.count
+        return out
+    }
+
+    func load(text: String) {
+        var items: [SpeakItem] = []
+        for (p, para) in text.components(separatedBy: .newlines).enumerated() {
+            for s in Self.split(para) { items.append(SpeakItem(text: s, paragraph: p)) }
+        }
+        load(items: items)
+    }
+
+    func load(items: [SpeakItem]) {
+        stopCurrent()
+        pendingStop = nil
+        loadGeneration += 1
+        endedAtEnd = false
+        statusMessage = nil
+        sentences = items.map(\.text)
+        paragraphs = items.map(\.paragraph)
+        sentenceCount = sentences.count
         currentIndex = 0
-        currentSentence = out.first ?? ""
+        currentSentence = sentences.first ?? ""
         currentWordRange = nil
         isSpeaking = false
         isPaused = false
+    }
+
+    /// Adds sentences to the end of the queue without interrupting playback (resumes if the queue had run dry).
+    func append(items: [SpeakItem]) {
+        guard !items.isEmpty else { return }
+        let old = sentences.count
+        sentences += items.map(\.text)
+        paragraphs += items.map(\.paragraph)
+        sentenceCount = sentences.count
+        if endedAtEnd && !isPaused { speak(at: old) }
+    }
+
+    /// Jump to the start of the current paragraph, or of the previous one if already at a paragraph start.
+    func previousParagraph() {
+        guard !sentences.isEmpty else { return }
+        let p = paragraphs[currentIndex]
+        var start = currentIndex
+        while start > 0 && paragraphs[start - 1] == p { start -= 1 }
+        if start == currentIndex && start > 0 {
+            let pp = paragraphs[start - 1]
+            while start > 0 && paragraphs[start - 1] == pp { start -= 1 }
+        }
+        speak(at: start)
+    }
+
+    /// Stops at the next word boundary (or immediately if idle), then calls completion on the main thread.
+    func stopAfterCurrentWord(_ completion: @escaping () -> Void) {
+        guard isSpeaking, !isPaused else { finish(); completion(); return }
+        pendingStop = completion
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in self?.firePendingStop() }
+    }
+
+    private func firePendingStop() {
+        guard let cb = pendingStop else { return }
+        pendingStop = nil
+        stopCurrent(); finish(); cb()
     }
 
     func play() {
@@ -171,12 +232,14 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         u.rate = Self.rate(forSpeed: speed)
         currentUtterance = u
         currentIndex = index
+        endedAtEnd = false
         currentSentence = text
         currentWordRange = nil
         isSpeaking = true
         isPaused = false
         log("sentence \(index + 1)/\(sentences.count): \(text.prefix(60))")
         synth.speak(u)
+        onSentenceStart?(index, text)
     }
 
     private func finish() {
@@ -200,6 +263,7 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         DispatchQueue.main.async {
             guard utterance === self.currentUtterance else { return }
             self.currentWordRange = range
+            if self.pendingStop != nil { self.firePendingStop() }
         }
     }
 
@@ -207,7 +271,7 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         DispatchQueue.main.async {
             guard utterance === self.currentUtterance else { return }
             let next = self.currentIndex + 1
-            if next < self.sentences.count { self.speak(at: next) } else { self.finish() }
+            if next < self.sentences.count { self.speak(at: next) } else { self.finish(); self.endedAtEnd = true }
         }
     }
 

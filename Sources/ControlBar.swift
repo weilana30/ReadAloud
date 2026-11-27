@@ -138,9 +138,9 @@ struct ControlBarView: View {
         HStack(spacing: 2) {
             Button { if longPressed { longPressed = false } else { speaker.back() } } label: { Image(systemName: "backward.fill") }
                 .simultaneousGesture(LongPressGesture(minimumDuration: 0.5).onEnded { _ in
-                    longPressed = true; speaker.skip(by: -3)
+                    longPressed = true; speaker.previousParagraph()
                 })
-                .help("Previous sentence (hold: back ~3 sentences)")
+                .help("Previous sentence (hold: start of paragraph)")
             Button { speaker.togglePlayPause() } label: {
                 Image(systemName: playing ? "pause.fill" : "play.fill")
                     .contentTransition(.symbolEffect(.replace))
