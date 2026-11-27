@@ -41,7 +41,11 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     private let logURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Logs/ReadAloud.log")
 
+    /// Transient message shown instead of "Idle" (e.g. "Nothing to read here"); cleared by load(text:).
+    @Published var statusMessage: String?
+
     var status: String {
+        if let m = statusMessage, !isSpeaking && !isPaused { return m }
         if sentenceCount == 0 || (!isSpeaking && !isPaused) { return "Idle" }
         return "\(isPaused ? "Paused" : "Speaking") \(currentIndex + 1)/\(sentenceCount)"
     }
@@ -99,6 +103,7 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
     func load(text: String) {
         stopCurrent()
+        statusMessage = nil
         let tokenizer = NLTokenizer(unit: .sentence)
         tokenizer.string = text
         var out: [String] = []

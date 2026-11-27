@@ -1,0 +1,184 @@
+import AppKit
+import ApplicationServices
+
+struct AXChunk {
+    let text: String
+    let frame: CGRect   // global screen coordinates, top-left origin
+}
+
+enum AXTextSource {
+    // MARK: Trust
+
+    static func isTrusted(prompt: Bool) -> Bool {
+        let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+        return AXIsProcessTrustedWithOptions([key: prompt] as CFDictionary)
+    }
+
+    // MARK: Frontmost app tracking (so the popover being active doesn't hide the real target)
+
+    private static var lastExternal: NSRunningApplication?
+    private static var observer: NSObjectProtocol?
+
+    static func startTracking() {
+        guard observer == nil else { return }
+        let me = ProcessInfo.processInfo.processIdentifier
+        if let f = NSWorkspace.shared.frontmostApplication, f.processIdentifier != me { lastExternal = f }
+        observer = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { n in
+            if let a = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+               a.processIdentifier != me { lastExternal = a }
+        }
+    }
+
+    static func targetApp() -> NSRunningApplication? {
+        let me = ProcessInfo.processInfo.processIdentifier
+        if let f = NSWorkspace.shared.frontmostApplication, f.processIdentifier != me { return f }
+        return lastExternal
+    }
+
+    // MARK: Selection
+
+    static func selectedText() -> String? {
+        guard let app = targetApp() else { return nil }
+        if let t = axSelectedText(pid: app.processIdentifier) { return t }
+        return copyFallback(app: app)
+    }
+
+    private static func axSelectedText(pid: pid_t) -> String? {
+        guard isTrusted(prompt: false) else { return nil }
+        let el = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(el, 0.5)
+        guard let focused = attr(el, kAXFocusedUIElementAttribute) else { return nil }
+        let f = focused as! AXUIElement
+        guard let s = attr(f, kAXSelectedTextAttribute) as? String else { return nil }
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? nil : t
+    }
+
+    /// Simulates ⌘C in the target app, reads the pasteboard, then restores the previous contents. Blocks up to ~0.6 s; call off the main thread.
+    private static func copyFallback(app: NSRunningApplication) -> String? {
+        guard isTrusted(prompt: false) else { return nil }   // posting events needs Accessibility
+        let pb = NSPasteboard.general
+        let saved: [[(NSPasteboard.PasteboardType, Data)]] = (pb.pasteboardItems ?? []).map { item in
+            item.types.compactMap { t in item.data(forType: t).map { (t, $0) } }
+        }
+        let before = pb.changeCount
+        let src = CGEventSource(stateID: .combinedSessionState)
+        let down = CGEvent(keyboardEventSource: src, virtualKey: 8, keyDown: true)   // 8 = "c"
+        let up = CGEvent(keyboardEventSource: src, virtualKey: 8, keyDown: false)
+        down?.flags = .maskCommand; up?.flags = .maskCommand
+        down?.postToPid(app.processIdentifier); up?.postToPid(app.processIdentifier)
+
+        var result: String?
+        for _ in 0..<12 {
+            Thread.sleep(forTimeInterval: 0.05)
+            if pb.changeCount != before { result = pb.string(forType: .string); break }
+        }
+        if pb.changeCount != before {
+            pb.clearContents()
+            let items = saved.map { entries -> NSPasteboardItem in
+                let it = NSPasteboardItem()
+                for (t, d) in entries { it.setData(d, forType: t) }
+                return it
+            }
+            if !items.isEmpty { pb.writeObjects(items) }
+        }
+        let t = result?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (t?.isEmpty ?? true) ? nil : t
+    }
+
+    // MARK: Visible text
+
+    static func visibleText(pid: pid_t, windowTitle: String?, windowFrame: CGRect?) -> [AXChunk] {
+        guard isTrusted(prompt: false) else { return [] }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.5)
+        guard let window = findWindow(app: app, title: windowTitle, frame: windowFrame),
+              let wf = frame(of: window) else { return [] }
+
+        var raw: [AXChunk] = []
+        var visited = 0
+        walk(window, depth: 0, clip: wf, inWeb: false, visited: &visited, out: &raw)
+
+        var chunks = raw.filter { $0.frame.intersects(wf) && $0.frame.height > 0 }
+        chunks.sort { a, b in
+            if abs(a.frame.minY - b.frame.minY) > 4 { return a.frame.minY < b.frame.minY }
+            return a.frame.minX < b.frame.minX
+        }
+        // Start at the first chunk whose top is inside the visible area.
+        if let i = chunks.firstIndex(where: { $0.frame.minY >= wf.minY }) { chunks = Array(chunks[i...]) }
+        return mergeLines(chunks)
+    }
+
+    private static func findWindow(app: AXUIElement, title: String?, frame f: CGRect?) -> AXUIElement? {
+        let wins = (attr(app, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+        if let title, !title.isEmpty, let w = wins.first(where: { attr($0, kAXTitleAttribute) as? String == title }) { return w }
+        if let f, let w = wins.first(where: { win in
+            guard let r = frame(of: win) else { return false }
+            return abs(r.minX - f.minX) < 3 && abs(r.minY - f.minY) < 3 && abs(r.width - f.width) < 3 && abs(r.height - f.height) < 3
+        }) { return w }
+        if let w = attr(app, kAXFocusedWindowAttribute) { return (w as! AXUIElement) }
+        return wins.first
+    }
+
+    private static func walk(_ el: AXUIElement, depth: Int, clip: CGRect, inWeb: Bool,
+                             visited: inout Int, out: inout [AXChunk]) {
+        guard depth < 40, visited < 5000 else { return }
+        visited += 1
+        let role = attr(el, kAXRoleAttribute) as? String ?? ""
+        let f = frame(of: el)
+        var clip = clip
+        var inWeb = inWeb
+        if role == "AXWebArea" { inWeb = true }
+        if role == "AXScrollArea" || role == "AXWebArea", let f { clip = clip.intersection(f) }
+        if let f, !f.isEmpty, !f.intersects(clip) { return }   // entirely scrolled/clipped away; skip subtree
+
+        var text: String?
+        switch role {
+        case "AXStaticText", "AXTextArea", "AXTextField":
+            text = attr(el, kAXValueAttribute) as? String
+            if (text ?? "").isEmpty, role == "AXStaticText" { text = attr(el, kAXTitleAttribute) as? String }
+        case "AXHeading", "AXLink":
+            if inWeb { text = attr(el, kAXTitleAttribute) as? String }
+        default: break
+        }
+        if let t = text?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty, let f {
+            out.append(AXChunk(text: t, frame: f))
+            // Heading/link titles usually duplicate their static-text children; don't descend into them.
+            if role == "AXHeading" || role == "AXLink" { return }
+        }
+        guard let kids = attr(el, kAXChildrenAttribute) as? [AXUIElement] else { return }
+        for k in kids {
+            if visited >= 5000 { break }
+            walk(k, depth: depth + 1, clip: clip, inWeb: inWeb, visited: &visited, out: &out)
+        }
+    }
+
+    /// Joins chunks that sit on the same line into one paragraph chunk; separate lines stay separate chunks.
+    private static func mergeLines(_ chunks: [AXChunk]) -> [AXChunk] {
+        var out: [AXChunk] = []
+        for c in chunks {
+            if let last = out.last, abs(last.frame.midY - c.frame.midY) < min(last.frame.height, c.frame.height) / 2,
+               c.frame.minX >= last.frame.minX {
+                out[out.count - 1] = AXChunk(text: last.text + " " + c.text, frame: last.frame.union(c.frame))
+            } else {
+                out.append(c)
+            }
+        }
+        return out
+    }
+
+    // MARK: Helpers
+
+    private static func attr(_ el: AXUIElement, _ name: String) -> CFTypeRef? {
+        var v: CFTypeRef?
+        return AXUIElementCopyAttributeValue(el, name as CFString, &v) == .success ? v : nil
+    }
+
+    private static func frame(of el: AXUIElement) -> CGRect? {
+        guard let p = attr(el, kAXPositionAttribute), let s = attr(el, kAXSizeAttribute) else { return nil }
+        var pt = CGPoint.zero, sz = CGSize.zero
+        guard AXValueGetValue(p as! AXValue, .cgPoint, &pt), AXValueGetValue(s as! AXValue, .cgSize, &sz) else { return nil }
+        return CGRect(origin: pt, size: sz)
+    }
+}
