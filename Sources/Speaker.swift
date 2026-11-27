@@ -13,7 +13,7 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     @Published var currentSentence = ""
     @Published var currentWordRange: NSRange?   // within currentSentence
 
-    @Published var voiceID: String { didSet { UserDefaults.standard.set(voiceID, forKey: Self.voiceKey); scheduleRestart() } }
+    @Published var voiceID: String { didSet { UserDefaults.standard.set(voiceID, forKey: Self.voiceKey); if voiceID != oldValue { voiceChanged() } } }
     @Published var speed: Double {
         didSet {
             UserDefaults.standard.set(speed, forKey: Self.speedKey)
@@ -81,6 +81,10 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     private var segOffsets: [Int] = []
     private static let maxUtteranceChars = 600
     private var restartWork: DispatchWorkItem?
+    /// True from a voice change until playback has been restarted with the new voice.
+    private(set) var voiceDirty = false
+    /// Sentence index that is being re-spoken because of a voice switch (Reader/SelfTest treat that repeat as expected); consumed once.
+    var voiceRestartIndex: Int?
     let logger = Logger(subsystem: "com.andrewweiland.readaloud", category: "speaker")
     let logURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Logs/ReadAloud.log")
@@ -215,6 +219,9 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
     func play() {
         guard !sentences.isEmpty else { return }
+        if voiceDirty, isSpeaking {   // voice changed while paused (or during the debounce): continue the same sentence with the new voice
+            notice = nil; isPaused = false; voiceRestartIndex = currentIndex; speak(at: min(currentIndex, sentences.count - 1)); return
+        }
         if isPaused {
             notice = nil
             synth.continueSpeaking()
@@ -248,11 +255,6 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         speak(at: currentIndex + 1)
     }
 
-    func preview() {
-        load(text: "Hello, this is a preview of the selected voice at the current speed.")
-        play()
-    }
-
     private func stopCurrent() {
         currentUtterance = nil   // delegate ignores callbacks for utterances that are no longer current
         #if KOKORO
@@ -265,6 +267,7 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     }
 
     func speak(at index: Int) {
+        voiceDirty = false
         stopCurrent()
         if synth.isPaused { synth.continueSpeaking() }
         guard index < sentences.count else { finish(); return }
@@ -309,6 +312,27 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         log("sentence \(index + 1)/\(sentences.count): \(text.prefix(60))")
         synth.speak(u)
         onSentenceStart?(index, text)
+    }
+
+    /// Voice changed: never previews. Idle: nothing to do. Reading: silence the old engine now and, after a short debounce, continue the
+    /// same sentence (from its start) with the new voice; the queue, Reader state and highlight stay as they are. Paused: stay paused, play() continues.
+    private func voiceChanged() {
+        restartWork?.cancel()
+        guard isSpeaking, !sentences.isEmpty else { log("voice -> \(voiceID) (idle, saved only)"); return }
+        log("voice -> \(voiceID) while \(isPaused ? "paused" : "speaking") at sentence \(currentIndex + 1)/\(sentences.count)")
+        voiceDirty = true
+        pendingStop = nil
+        stopCurrent()   // cancels the old engine's synthesis (generation tokens / request ids) so no old-voice audio plays afterwards
+        guard !isPaused else { return }
+        let gen = loadGeneration
+        let w = DispatchWorkItem { [weak self] in
+            guard let self, self.loadGeneration == gen, self.isSpeaking, !self.isPaused, self.voiceDirty else { return }
+            self.voiceRestartIndex = self.currentIndex
+            self.log("voice switch: continuing at sentence \(self.currentIndex + 1) with \(self.voiceID)")
+            self.speak(at: self.currentIndex)
+        }
+        restartWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: w)
     }
 
     /// Voice/speed changed while speaking: restart at the current sentence once the slider settles.

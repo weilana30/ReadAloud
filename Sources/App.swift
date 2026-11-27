@@ -59,6 +59,14 @@ struct ReadAloudApp: App {
                 DispatchQueue.main.asyncAfter(deadline: .now() + at) { appLog("debug-speed: \(v)"); s.speed = v }
             }
         }
+        // Debug: --debug-voice-switch "phonon/easton@4,qwen3/ryan@9,kokoro:3@14" switches voice mid-read at those seconds.
+        if let i = args.firstIndex(of: "--debug-voice-switch"), i + 1 < args.count {
+            for step in args[i + 1].split(separator: ",") {
+                let a = step.split(separator: "@"); guard a.count == 2, let at = Double(a[1]) else { continue }
+                let id = a[0].contains("/") ? "mlx:" + a[0].replacingOccurrences(of: "/", with: ":") : String(a[0])
+                DispatchQueue.main.asyncAfter(deadline: .now() + at) { appLog("debug-voice-switch: \(id)"); s.voiceID = id }
+            }
+        }
         // Debug: --debug-voice <id> selects a voice; --debug-preload loads its MLX engine after 1 s (cold-start timing).
         if let i = args.firstIndex(of: "--debug-voice"), i + 1 < args.count { s.voiceID = args[i + 1] }
         if args.contains("--debug-preload") { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { s.warmUp() } }

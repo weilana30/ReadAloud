@@ -247,8 +247,10 @@ final class Reader: ObservableObject {
     private func sentenceStarted(_ i: Int, _ text: String) {
         guard let speaker, speaker.loadGeneration == speakerGen, i < meta.count, let t = target else { return }
         let m = meta[i]
-        SelfTest.shared.record(text)
-        appLog("spoken #\(i) src=\(m.source) chunk=\(m.chunk)\(m.partial ? " (split)" : ""): \(text.prefix(70))")
+        let restart = speaker.voiceRestartIndex == i
+        speaker.voiceRestartIndex = nil
+        if restart { SelfTest.shared.voiceRestart() } else { SelfTest.shared.record(text) }
+        appLog("spoken #\(i)\(restart ? " (restarted after voice switch)" : "") src=\(m.source) chunk=\(m.chunk)\(m.partial ? " (split)" : ""): \(text.prefix(70))")
         UserDefaults.standard.set(["s": text, "i": i], forKey: posKey(t))
         if !fetching && m.chunk == onScreenChunk {
             Highlight.shared.begin(id: i, sentence: text, words: m.words, win: m.win, windowID: t.windowID, frame: m.frame)

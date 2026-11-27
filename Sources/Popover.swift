@@ -255,7 +255,7 @@ struct PopoverView: View {
             Menu {
                 ForEach(voiceChoices) { v in
                     Button {
-                        speaker.voiceID = v.id; speaker.preview()
+                        speaker.voiceID = v.id
                     } label: {
                         if v.id == speaker.voiceID { Label(VoiceCuration.label(v), systemImage: "checkmark") } else { Text(VoiceCuration.label(v)) }
                     }

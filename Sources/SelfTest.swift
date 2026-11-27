@@ -42,6 +42,8 @@ final class SelfTest {
         return out
     }
 
+    private var voiceRestarts = 0
+    func voiceRestart() { if active { voiceRestarts += 1; queueDone = false } }
     func record(_ sentence: String) { if active { spoken.append(sentence); queueDone = false } }
     /// Done once the queue has run dry AFTER the reader declared the document finished (the two events arrive in either order).
     func queueEnded(documentEnded: Bool) { if active { queueDone = true; if documentEnded { finish(why: "end") } } }
@@ -62,7 +64,7 @@ final class SelfTest {
         }
         if why == "timeout" { problems.append("timed out before the end of the document") }
         let ok = problems.isEmpty
-        appLog("selftest: \(ok ? "PASS" : "FAIL") (\(why)) spoken=\(spoken.count) expected=\(expected.count) in \(Int(Date().timeIntervalSince(started))) s" + (ok ? "" : "\n  " + problems.joined(separator: "\n  ")))
+        appLog("selftest: \(ok ? "PASS" : "FAIL") (\(why)) voiceRestarts=\(voiceRestarts) spoken=\(spoken.count) expected=\(expected.count) in \(Int(Date().timeIntervalSince(started))) s" + (ok ? "" : "\n  " + problems.joined(separator: "\n  ")))
         if let v = Optional(origVoice), !v.isEmpty { Reader.shared.speaker?.voiceID = v }
         Reader.shared.speaker?.speed = origSpeed
         Reader.shared.speaker?.stop()
