@@ -1,7 +1,7 @@
 #if KOKORO
 import Foundation
 
-/// On-device Kokoro-82M text-to-speech (sherpa-onnx, int8, CPU). Synthesis runs one sentence per call on a single serial
+/// On-device Kokoro-82M text-to-speech (sherpa-onnx, fp32 or int8 model, CPU). Synthesis runs one sentence per call on a single serial
 /// background queue; results are delivered on the main thread and dropped when `cancelAll()` has been called since submission.
 final class KokoroEngine {
     static let shared = KokoroEngine()
@@ -9,15 +9,16 @@ final class KokoroEngine {
     /// Speaker ids inside voices.bin.
     static let voices: [(id: Int, name: String)] = [(3, "Heart"), (2, "Bella"), (16, "Michael"), (21, "Emma")]
 
-    static var modelDir: String? {
-        guard let d = Bundle.main.resourceURL?.appendingPathComponent("kokoro").path,
-              FileManager.default.fileExists(atPath: d + "/model.int8.onnx") else { return nil }
-        return d
+    /// Bundled model file: the full-precision model.onnx when present (clearly less hiss than int8, and faster on Apple silicon), else the int8 one.
+    static var modelFile: String? {
+        guard let d = Bundle.main.resourceURL?.appendingPathComponent("kokoro").path else { return nil }
+        return ["model.onnx", "model.int8.onnx"].first { FileManager.default.fileExists(atPath: d + "/" + $0) }
     }
+    static var modelDir: String? { modelFile == nil ? nil : Bundle.main.resourceURL?.appendingPathComponent("kokoro").path }
     static var isAvailable: Bool { modelDir != nil }
     static func sid(of voiceID: String) -> Int? { voiceID.hasPrefix("kokoro:") ? Int(voiceID.dropFirst(7)) : nil }
 
-    /// Seconds without use before the model is released (~600 MB). READALOUD_KOKORO_IDLE overrides it (test hook).
+    /// Seconds without use before the model is released (~700 MB with the fp32 model). READALOUD_KOKORO_IDLE overrides it (test hook).
     private let idleLimit = Double(ProcessInfo.processInfo.environment["READALOUD_KOKORO_IDLE"] ?? "") ?? 600
     private let queue = DispatchQueue(label: "readaloud.kokoro", qos: .userInitiated)
     private let lock = NSLock()
@@ -88,7 +89,7 @@ final class KokoroEngine {
         if let tts { return tts }
         guard let dir = Self.modelDir else { return nil }
         let t0 = Date()
-        let strs = [dir + "/model.int8.onnx", dir + "/voices.bin", dir + "/tokens.txt", dir + "/espeak-ng-data", "en-us", "cpu"]
+        let strs = [dir + "/" + (Self.modelFile ?? "model.int8.onnx"), dir + "/voices.bin", dir + "/tokens.txt", dir + "/espeak-ng-data", "en-us", "cpu"]
             .map { (s: String) -> UnsafeMutablePointer<CChar> in strdup(s)! }
         defer { strs.forEach { free($0) } }
         var cfg = SherpaOnnxOfflineTtsConfig()
@@ -102,7 +103,7 @@ final class KokoroEngine {
         guard let p = SherpaOnnxCreateOfflineTts(&cfg) else { appLog("kokoro: model load FAILED"); return nil }
         tts = p
         lock.lock(); loaded = true; lastUse = Date(); lock.unlock()
-        appLog(String(format: "kokoro: model loaded in %.2fs", Date().timeIntervalSince(t0)))
+        appLog(String(format: "kokoro: model %@ loaded in %.2fs", Self.modelFile ?? "?", Date().timeIntervalSince(t0)))
         return p
     }
 

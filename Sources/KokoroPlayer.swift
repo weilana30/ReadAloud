@@ -25,12 +25,18 @@ final class KokoroPlayer {
 
     private static let sr = Double(KokoroEngine.sampleRate)
     private let audio = AVAudioEngine(), node = AVAudioPlayerNode(), pitch = AVAudioUnitTimePitch()
+    /// Gentle high shelf (-5 dB above 9 kHz): the vocoder's residual hiss lives there; speech clarity (< 8 kHz) is untouched.
+    private let eq: AVAudioUnitEQ = {
+        let e = AVAudioUnitEQ(numberOfBands: 1), b = e.bands[0]
+        b.filterType = .highShelf; b.frequency = 9000; b.gain = -5; b.bypass = false
+        return e
+    }()
     private let format = AVAudioFormat(standardFormatWithSampleRate: sr, channels: 1)!
     private var wired = false
     private var timer: Timer?
     private var gen = 0
     private var sid = 3
-    private(set) var rate: Float = 1 { didSet { pitch.rate = rate } }
+    private(set) var rate: Float = 1 { didSet { applyRate() } }
     private var running = false, paused = false
     private var entries: [Entry] = []
     private var reported = 0                  // entries whose sentence start has been announced
@@ -59,12 +65,13 @@ final class KokoroPlayer {
         gen += 1
         self.sid = sid; self.rate = Float(rate)
         if !wired {
-            audio.attach(node); audio.attach(pitch)
+            audio.attach(node); audio.attach(pitch); audio.attach(eq)
             audio.connect(node, to: pitch, format: format)
-            audio.connect(pitch, to: audio.mainMixerNode, format: format)
+            audio.connect(pitch, to: eq, format: format)
+            audio.connect(eq, to: audio.mainMixerNode, format: format)
             wired = true
         }
-        pitch.rate = self.rate
+        applyRate()
         idlePause?.cancel(); idlePause = nil
         let ta = Date()
         do { if !audio.isRunning { try audio.start(); appLog(String(format: "kokoro: audio engine started in %.0f ms", Date().timeIntervalSince(ta) * 1000)) } } catch { appLog("kokoro: audio engine failed: \(error)"); }
@@ -93,6 +100,9 @@ final class KokoroPlayer {
 
     func pause() { guard running, !paused else { return }; paused = true; node.pause() }
     func resume() { guard running, paused else { return }; paused = false; node.play() }
+    /// Time-pitch only runs when the speed is not 1.0 (bypassing it at 1.0 saves CPU and its latency/artifacts).
+    private func applyRate() { pitch.rate = rate; pitch.bypass = abs(rate - 1) < 0.001 }
+
     func setRate(_ r: Double) { rate = Float(r) }
 
     /// Speaker appended sentences: keep synthesizing.

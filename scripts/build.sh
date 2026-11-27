@@ -17,7 +17,7 @@ mkdir -p "$MODULE_CACHE"
 # Optional on-device Kokoro voice: enabled only when scripts/fetch-kokoro.sh has populated Vendor/kokoro.
 KOKORO="$ROOT/Vendor/kokoro"
 KOKORO_FLAGS=()
-if [ -f "$KOKORO/lib/libsherpa-onnx-c-api.dylib" ] && [ -f "$KOKORO/model/model.int8.onnx" ]; then
+if [ -f "$KOKORO/lib/libsherpa-onnx-c-api.dylib" ] && { [ -f "$KOKORO/model/model.onnx" ] || [ -f "$KOKORO/model/model.int8.onnx" ]; }; then
   KOKORO_FLAGS=(-D KOKORO -import-objc-header "$ROOT/Sources/Kokoro/bridge.h" -Xcc -I"$KOKORO/include"
     -L "$KOKORO/lib" -lsherpa-onnx-c-api -Xlinker -rpath -Xlinker @executable_path/../Frameworks)
   echo "Kokoro: enabled"
@@ -37,6 +37,8 @@ if [ ${#KOKORO_FLAGS[@]} -gt 0 ]; then
   mkdir -p "$CONTENTS/Frameworks" "$CONTENTS/Resources/kokoro"
   cp "$KOKORO"/lib/libsherpa-onnx-c-api.dylib "$KOKORO"/lib/libonnxruntime.dylib "$CONTENTS/Frameworks/"
   cp -R "$KOKORO"/model/. "$CONTENTS/Resources/kokoro/"
+  # Ship one model only: fp32 (less hiss) when fetched, else int8.
+  if [ -f "$KOKORO/model/model.onnx" ]; then rm -f "$CONTENTS/Resources/kokoro/model.int8.onnx"; echo "Kokoro model: fp32"; else echo "Kokoro model: int8 (run scripts/fetch-kokoro.sh for the cleaner fp32 model)"; fi
   # Nested code first, then the app.
   codesign --force -s "$SIGN_ID" "$CONTENTS"/Frameworks/*.dylib
 fi
