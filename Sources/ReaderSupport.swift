@@ -38,7 +38,7 @@ extension Reader {
             fakeIndex += 1
             let txt = (try? String(contentsOfFile: "\(dir)/\(min(fakeIndex, 99)).txt")) ?? (try? String(contentsOfFile: "\(dir)/last.txt")) ?? ""
             let paras = txt.components(separatedBy: "\n\n").filter { !$0.isEmpty }
-            return paras.isEmpty ? nil : Chunk(paras: paras, frames: paras.map { _ in nil }, source: "ocr")
+            return paras.isEmpty ? nil : Chunk(paras: paras, frames: paras.map { _ in nil }, source: "ax")
         }
         let ax = ProcessInfo.processInfo.environment["READALOUD_FORCE_OCR"] != nil ? [] : AXTextSource.visibleText(pid: t.pid, windowTitle: t.title, windowFrame: t.frame)   // env: test hook
         if ax.reduce(0, { $0 + $1.text.split(whereSeparator: \.isWhitespace).count }) >= 40 {
@@ -110,7 +110,7 @@ extension Reader {
 
     // MARK: Page turning
 
-    static func pageKey(_ t: ReadTarget) -> CGKeyCode { kindleIDs.contains(t.bundleID ?? "") ? 124 : 121 }
+    static func pageKey(_ t: ReadTarget) -> CGKeyCode { bookIDs.contains(t.bundleID ?? "") ? 124 : 121 }
 
     private static var askedPostEvent = false
     /// Page turns need post-event access. Prompts once (AX trust + post-event) and returns false when missing.

@@ -20,13 +20,29 @@ struct Fingerprint { var pixels: [UInt8]?; var text: String? }
 /// The reading engine: picks a text source per window, keeps the Speaker queue fed across pages, and follows the user.
 final class Reader: ObservableObject {
     static let shared = Reader()
-    static let kindleIDs: Set<String> = ["com.amazon.Lassen"]
+    /// Apps that turn pages with the right-arrow key (and show a page number).
+    static let bookIDs: Set<String> = ["com.amazon.Lassen", "com.apple.iBooksX"]
+    /// Targets for which "Turn pages automatically" applies: books plus Preview (PDFs).
+    static let pagedIDs: Set<String> = bookIDs.union(["com.apple.Preview"])
+    static let autoTurnKey = "autoTurnPages"
 
     weak var speaker: Speaker? { didSet { hookSpeaker() } }
     @Published private(set) var quickApps: [PickedWindow] = []
     /// App being read (nil for a plain selection) and, for Kindle, the page number; drives the popover status line.
     @Published private(set) var readingApp: String?
     @Published private(set) var pageNo: Int?
+    /// True while the loaded target is a book / paged document; drives the "Turn pages automatically" toggle.
+    @Published private(set) var isBookLike = false
+    @Published var autoTurnPages: Bool = (UserDefaults.standard.object(forKey: Reader.autoTurnKey) as? Bool) ?? true {
+        didSet {
+            UserDefaults.standard.set(autoTurnPages, forKey: Self.autoTurnKey)
+            appLog("autoTurnPages = \(autoTurnPages)")
+            if autoTurnPages, holding { holding = false; speaker?.notice = nil; prefetch() }
+        }
+    }
+    /// Auto-turn is off and the current page has been read to its end; waiting for the user to turn the page.
+    private var holding = false
+    var hasTarget: Bool { target != nil }
 
     private var gen = 0
     private var target: ReadTarget?
@@ -84,12 +100,25 @@ final class Reader: ObservableObject {
         quickApps = NSWorkspace.shared.runningApplications.compactMap { app in
             guard app.activationPolicy == .regular, let b = app.bundleIdentifier else { return nil }
             if let p = WindowPicker.shared.lastPicked(bundleID: b) { return p }
-            guard Reader.kindleIDs.contains(b), let t = Reader.windowForApp(pid: app.processIdentifier, name: app.localizedName ?? "Kindle", bundle: b) else { return nil }
+            guard Reader.bookIDs.contains(b), let t = Reader.windowForApp(pid: app.processIdentifier, name: app.localizedName ?? "Kindle", bundle: b) else { return nil }
             return PickedWindow(windowID: t.windowID, pid: t.pid, appName: t.appName, bundleID: b, title: t.title, frame: t.frame)
         }
     }
 
-    func cancel() { gen += 1; target = nil; timer?.invalidate(); timer = nil; fetching = false; readingApp = nil; pageNo = nil; Highlight.shared.clear() }
+    func cancel() {
+        gen += 1; target = nil; timer?.invalidate(); timer = nil; fetching = false; holding = false
+        readingApp = nil; pageNo = nil; isBookLike = false; Highlight.shared.clear()
+    }
+
+    /// Full stop (control bar close): speech, monitoring, prefetch, highlight and loaded text are all dropped. Saved positions are kept.
+    func stopAll() {
+        cancel()
+        speaker?.stop()
+        appLog("stopped: reader target=\(hasTarget) app=\(readingApp ?? "nil") speaker=\(speaker?.status ?? "?") sentences=\(speaker?.sentenceCount ?? -1)")
+    }
+
+    /// Debug (--render-book): pretend a book is loaded so the toggle renders.
+    func debugForceBook() { isBookLike = true }
 
     /// Surfaces a one-line problem in the popover status and the control bar caption.
     private func fail(_ msg: String) {
@@ -123,7 +152,8 @@ final class Reader: ObservableObject {
         var items = ingest(c, first: true).items
         if items.isEmpty, let cr = carry { items = [cr]; carry = nil; ended = true }   // single unterminated sentence
         guard !items.isEmpty else { fail("Nothing to read here"); return }
-        readingApp = t.appName; pageNo = Reader.kindleIDs.contains(t.bundleID ?? "") ? 1 : nil
+        readingApp = t.appName; pageNo = Reader.bookIDs.contains(t.bundleID ?? "") ? 1 : nil
+        isBookLike = Reader.pagedIDs.contains(t.bundleID ?? ""); holding = false
         if useSaved, let saved = UserDefaults.standard.dictionary(forKey: posKey(t)), let s = saved["s"] as? String,
            let i = items.firstIndex(where: { Reader.norm($0.text) == Reader.norm(s) }), i > 0 {
             appLog("resume: starting at saved sentence #\(i) of visible text")
@@ -191,7 +221,27 @@ final class Reader: ObservableObject {
         if !fetching && m.chunk == onScreenChunk {
             Highlight.shared.begin(id: i, sentence: text, words: m.words, win: m.win, windowID: t.windowID, frame: m.frame)
         } else { Highlight.shared.clear() }   // page is being turned / content on screen is not this sentence's page
-        if !fetching && !ended && i >= meta.count - 2 { prefetch() }
+        if !fetching && !ended && !holding && i >= meta.count - 2 {
+            if autoTurnPages || !isBookLike { prefetch() } else { holdAtEndOfPage() }
+        }
+    }
+
+    /// Auto-turn is off: let the last sentences of this page play, then pause quietly (see queueEnded).
+    private func holdAtEndOfPage() {
+        holding = true
+        if let cr = carry, let speaker {
+            carry = nil
+            meta.append(ChunkMeta(norm: Reader.norm(cr.text), source: lastSource, chunk: chunkNo, frame: cr.frame))
+            speaker.append(items: [SpeakItem(text: cr.text, paragraph: cr.para)])
+        }
+        appLog("auto-turn off: holding at end of page \(chunkNo)")
+    }
+
+    private func queueEnded() {
+        guard holding, target != nil, let speaker, speaker.loadGeneration == speakerGen else { return }
+        Highlight.shared.clear()
+        speaker.notice = "End of page — turn the page to continue"
+        appLog("end of page: paused, waiting for the user to turn the page")
     }
 
     private func prefetch() {
@@ -254,7 +304,7 @@ final class Reader: ObservableObject {
         guard let speaker, let t = target, !fetching, !ticking else { return }
         if speaker.loadGeneration != speakerGen { cancel(); return }
         guard Reader.currentWindow(t) != nil else { windowGone(); return }
-        guard speaker.isSpeaking, !speaker.isPaused else { return }
+        guard holding || (speaker.isSpeaking && !speaker.isPaused) else { return }
         if let sel = Reader.axSelection(pid: t.pid) {
             if sel != lastSel {
                 lastSel = sel
@@ -281,6 +331,7 @@ final class Reader: ObservableObject {
         guard let speaker, !hooked else { return }
         hooked = true
         speaker.onSentenceStart = { [weak self] i, t in self?.sentenceStarted(i, t) }
+        speaker.onQueueEnd = { [weak self] in self?.queueEnded() }
         let pause = { [weak self] (why: String) in
             guard let sp = self?.speaker, sp.isSpeaking, !sp.isPaused else { return }
             appLog("auto-pause: \(why)"); sp.pause()

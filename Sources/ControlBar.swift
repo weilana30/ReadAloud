@@ -70,32 +70,6 @@ final class ControlBarModel: ObservableObject {
 
 // MARK: Views
 
-private struct BarButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View { BarButtonBody(configuration: configuration) }
-    struct BarButtonBody: View {
-        let configuration: ButtonStyle.Configuration
-        @State private var hovering = false
-        var body: some View {
-            configuration.label
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.primary)
-                .frame(width: 30, height: 30)
-                .background(Circle().fill(Color.primary.opacity(configuration.isPressed ? 0.2 : hovering ? 0.12 : 0)))
-                .contentShape(Circle())
-                .onHover { hovering = $0 }
-        }
-    }
-}
-
-private struct VisualEffect: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let v = NSVisualEffectView()
-        v.material = .popover; v.blendingMode = .behindWindow; v.state = .active
-        return v
-    }
-    func updateNSView(_ v: NSVisualEffectView, context: Context) {}
-}
-
 private struct VoiceListView: View {
     @ObservedObject var speaker: Speaker
     var body: some View {
@@ -126,6 +100,7 @@ private struct VoiceListView: View {
 struct ControlBarView: View {
     @ObservedObject var speaker: Speaker
     @ObservedObject var model: ControlBarModel
+    @ObservedObject var reader: Reader = .shared
     var onClose: () -> Void = {}
     var solidBackdrop = false      // offscreen rendering cannot draw NSVisualEffectView
     @State private var longPressed = false
@@ -209,6 +184,8 @@ struct ControlBarView: View {
                 .help("Click to cycle speed; scroll to fine-tune")
                 .transition(.opacity)
 
+                if reader.isBookLike { PageTurnToggle(reader: reader).transition(.opacity) }
+
                 Button { model.showVoices.toggle() } label: { Image(systemName: "person.wave.2") }
                     .popover(isPresented: $model.showVoices, arrowEdge: .bottom) { VoiceListView(speaker: speaker) }
                     .help("Voice")
@@ -222,13 +199,14 @@ struct ControlBarView: View {
         .buttonStyle(BarButtonStyle())
         .padding(.horizontal, 10)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background { if solidBackdrop { Color(nsColor: .windowBackgroundColor) } else { VisualEffect() } }
+        .background { if solidBackdrop { Color(nsColor: .windowBackgroundColor) } else { BarVisualEffect() } }
         .overlay(alignment: .bottom) { progressBar }
         .clipShape(Capsule())
         .overlay(Capsule().strokeBorder(Color.primary.opacity(0.15), lineWidth: 0.5))
         .onHover { model.hover($0) }
         .animation(barAnimation(), value: model.expanded)
         .animation(barAnimation(), value: playing)
+        .animation(barAnimation(), value: reader.isBookLike)
     }
 
     private var progressBar: some View {
@@ -251,7 +229,7 @@ final class ControlBarController: ObservableObject {
     static let originKey = "controlBarOrigin"
     static let height: CGFloat = 46
     static let collapsedWidth: CGFloat = 280
-    static let expandedWidth: CGFloat = 460
+    static let expandedWidth: CGFloat = 492
 
     @Published private(set) var isVisible = false
     let model = ControlBarModel()
@@ -297,8 +275,9 @@ final class ControlBarController: ObservableObject {
         isVisible = false
     }
 
-    private func close() {
-        speaker?.pause()
+    /// Close (xmark): a full stop, not a pause, so the popover goes back to "Start reading".
+    func close() {
+        Reader.shared.stopAll()
         hide()
     }
 

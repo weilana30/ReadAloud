@@ -33,8 +33,9 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     @Published var voiceID: String { didSet { UserDefaults.standard.set(voiceID, forKey: Self.voiceKey) } }
     @Published var speed: Double { didSet { UserDefaults.standard.set(speed, forKey: Self.speedKey) } }
 
-    let voices: [VoiceInfo]
-    let voiceGroups: [VoiceGroup]
+    @Published private(set) var voices: [VoiceInfo] = []
+    @Published private(set) var voiceGroups: [VoiceGroup] = []
+    static let autoUpgradedKey = "autoUpgradedVoice"
 
     private let synth = AVSpeechSynthesizer()
     private var sentences: [String] = []
@@ -47,6 +48,8 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     var onSentenceStart: ((Int, String) -> Void)?
     /// Called (main thread) for each word about to be spoken: range within the current sentence string (UTF-16).
     var onWord: ((NSRange) -> Void)?
+    /// Called (main thread) when the queue has played to its end (no more sentences to speak).
+    var onQueueEnd: (() -> Void)?
     private var currentUtterance: AVSpeechUtterance?
     private let logger = Logger(subsystem: "com.andrewweiland.readaloud", category: "speaker")
     private let logURL = FileManager.default.homeDirectoryForCurrentUser
@@ -67,29 +70,8 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     }
 
     override init() {
-        let all = AVSpeechSynthesisVoice.speechVoices().map { v in
-            VoiceInfo(id: v.identifier, name: v.name, language: v.language,
-                      quality: Self.qualityLabel(v.quality), qualityRank: v.quality.rawValue)
-        }
-        // English first, then by language code; within a language best quality first, then name.
-        voices = all.sorted {
-            let e0 = $0.language.hasPrefix("en"), e1 = $1.language.hasPrefix("en")
-            if e0 != e1 { return e0 }
-            if $0.language != $1.language { return $0.language < $1.language }
-            if $0.qualityRank != $1.qualityRank { return $0.qualityRank > $1.qualityRank }
-            return $0.name < $1.name
-        }
-        voiceGroups = Dictionary(grouping: voices, by: \.language).map { lang, vs in
-            VoiceGroup(language: lang, title: Locale.current.localizedString(forIdentifier: lang) ?? lang, voices: vs)
-        }.sorted {
-            let e0 = $0.language.hasPrefix("en"), e1 = $1.language.hasPrefix("en")
-            if e0 != e1 { return e0 }
-            // en-US before other English
-            if e0 && (($0.language == "en-US") != ($1.language == "en-US")) { return $0.language == "en-US" }
-            return $0.language < $1.language
-        }
-
         let saved = UserDefaults.standard.string(forKey: Self.voiceKey)
+        let all = Self.installedVoices()
         // Best English: quality, then en-US, then a non-novelty (com.apple.voice.* / siri) id, then Samantha.
         func score(_ v: VoiceInfo) -> [Int] {
             [v.qualityRank, v.language == "en-US" ? 1 : 0,
@@ -103,8 +85,50 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
         super.init()
         synth.delegate = self
-        let v = voices.first { $0.id == voiceID }
+        let v = all.first { $0.id == voiceID }
         log("launch: restored voice=\(v?.name ?? "none") [\(v?.quality ?? "-")] id=\(voiceID) speed=\(String(format: "%.2f", speed))x saved=\(saved != nil)")
+        reloadVoices(reason: "launch")
+        NotificationCenter.default.addObserver(forName: AVSpeechSynthesizer.availableVoicesDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.reloadVoices(reason: "availableVoicesDidChange")
+        }
+    }
+
+    private static func installedVoices() -> [VoiceInfo] {
+        AVSpeechSynthesisVoice.speechVoices().map { v in
+            VoiceInfo(id: v.identifier, name: v.name, language: v.language,
+                      quality: Self.qualityLabel(v.quality), qualityRank: v.quality.rawValue)
+        }
+    }
+
+    /// Re-reads the installed voices (new downloads show up without relaunching) and, once, upgrades a Standard saved voice to the best natural one.
+    func reloadVoices(reason: String) {
+        let all = Self.installedVoices()
+        // English first, then by language code; within a language best quality first, then name.
+        let sorted = all.sorted {
+            let e0 = $0.language.hasPrefix("en"), e1 = $1.language.hasPrefix("en")
+            if e0 != e1 { return e0 }
+            if $0.language != $1.language { return $0.language < $1.language }
+            if $0.qualityRank != $1.qualityRank { return $0.qualityRank > $1.qualityRank }
+            return $0.name < $1.name
+        }
+        let groups = Dictionary(grouping: sorted, by: \.language).map { lang, vs in
+            VoiceGroup(language: lang, title: Locale.current.localizedString(forIdentifier: lang) ?? lang, voices: vs)
+        }.sorted {
+            let e0 = $0.language.hasPrefix("en"), e1 = $1.language.hasPrefix("en")
+            if e0 != e1 { return e0 }
+            if e0 && (($0.language == "en-US") != ($1.language == "en-US")) { return $0.language == "en-US" }
+            return $0.language < $1.language
+        }
+        if sorted.map(\.id) != voices.map(\.id) { voices = sorted; voiceGroups = groups }
+        let top = VoiceCuration.top(sorted, selected: voiceID).map(VoiceCuration.label).joined(separator: ", ")
+        log("voices (\(reason)): \(sorted.count) installed; curated: \(top)")
+        let d = UserDefaults.standard
+        if !d.bool(forKey: Self.autoUpgradedKey), let cur = sorted.first(where: { $0.id == voiceID }), cur.qualityRank < 2,
+           let best = VoiceCuration.ranked(sorted).first, best.qualityRank >= 2 {
+            d.set(true, forKey: Self.autoUpgradedKey)
+            voiceID = best.id
+            log("auto-upgraded voice \(cur.name) -> \(best.name) [\(best.quality)]")
+        }
     }
 
     private static func qualityLabel(_ q: AVSpeechSynthesisVoiceQuality) -> String {
@@ -189,6 +213,9 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         pendingStop = nil
         stopCurrent(); finish(); cb()
     }
+
+    /// Full stop: silences speech and empties the queue, so the app reads as idle ("Ready").
+    func stop() { load(items: []) }
 
     func play() {
         guard !sentences.isEmpty else { return }
@@ -281,7 +308,7 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         DispatchQueue.main.async {
             guard utterance === self.currentUtterance else { return }
             let next = self.currentIndex + 1
-            if next < self.sentences.count { self.speak(at: next) } else { self.finish(); self.endedAtEnd = true }
+            if next < self.sentences.count { self.speak(at: next) } else { self.finish(); self.endedAtEnd = true; self.onQueueEnd?() }
         }
     }
 

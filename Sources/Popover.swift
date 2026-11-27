@@ -173,6 +173,9 @@ struct PopoverView: View {
             Text("Tip: select text and press ⌥ Esc").font(.system(size: 11)).foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity).padding(.top, 6)
             Divider().padding(.vertical, 8)
+            if reader.isBookLike {
+                SwitchRow(symbol: "book.pages", title: "Turn pages automatically", isOn: reader.autoTurnPages) { reader.autoTurnPages = $0 }
+            }
             voiceRow
             if robotic {
                 Button(action: Self.openVoiceSettings) {
@@ -198,6 +201,7 @@ struct PopoverView: View {
         .background { if demo { Color(nsColor: .windowBackgroundColor) } }
         .onAppear {
             perms.startPolling(); reader.refreshQuickApps(); loginOn = SMAppService.mainApp.status == .enabled
+            if !demo { speaker.reloadVoices(reason: "popover appeared") }
             if !demo, !VoiceCuration.ranked(speaker.voices).contains(where: { $0.id == speaker.voiceID }),
                let best = VoiceCuration.ranked(speaker.voices).first { speaker.voiceID = best.id }
         }

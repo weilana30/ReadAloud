@@ -31,6 +31,17 @@ struct ReadAloudApp: App {
             let name = args[i + 1]
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { Reader.shared.readApp(named: name) }
         }
+        if args.contains("--render-book") { Reader.shared.debugForceBook() }
+        if let i = args.firstIndex(of: "--debug-close-after"), i + 1 < args.count, let secs = Double(args[i + 1]) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + secs) {
+                appLog("debug-close: before: speaker=\(s.status) paused=\(s.isPaused) sentences=\(s.sentenceCount) readingApp=\(Reader.shared.readingApp ?? "nil") target=\(Reader.shared.hasTarget) bar=\(ControlBarController.shared.isVisible)")
+                ControlBarController.shared.close()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
+                    appLog("debug-close: after: status=\(s.status) speaking=\(s.isSpeaking) paused=\(s.isPaused) sentences=\(s.sentenceCount) caption='\(s.currentSentence)' readingApp=\(Reader.shared.readingApp ?? "nil") target=\(Reader.shared.hasTarget) bookLike=\(Reader.shared.isBookLike) bar=\(ControlBarController.shared.isVisible) popoverLoaded=\(s.isSpeaking || s.isPaused)")
+                    exit(0)
+                }
+            }
+        }
         if args.contains("--dump-selection") {
             DispatchQueue.global().asyncAfter(deadline: .now() + 3) {
                 let t = AXTextSource.selectedText()
