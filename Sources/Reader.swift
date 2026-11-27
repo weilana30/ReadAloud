@@ -138,7 +138,7 @@ final class Reader: ObservableObject {
 
     // MARK: Session
 
-    private func start(_ t0: ReadTarget, useSaved: Bool) {
+    func start(_ t0: ReadTarget, useSaved: Bool) {
         cancel()
         let g = gen
         target = t0
@@ -247,6 +247,7 @@ final class Reader: ObservableObject {
     private func sentenceStarted(_ i: Int, _ text: String) {
         guard let speaker, speaker.loadGeneration == speakerGen, i < meta.count, let t = target else { return }
         let m = meta[i]
+        SelfTest.shared.record(text)
         appLog("spoken #\(i) src=\(m.source) chunk=\(m.chunk)\(m.partial ? " (split)" : ""): \(text.prefix(70))")
         UserDefaults.standard.set(["s": text, "i": i], forKey: posKey(t))
         if !fetching && m.chunk == onScreenChunk {
@@ -269,6 +270,7 @@ final class Reader: ObservableObject {
 
     private func queueEnded() {
         guard target != nil, let speaker, speaker.loadGeneration == speakerGen else { return }
+        SelfTest.shared.queueEnded(documentEnded: ended)
         if !holding && !fetching && !ended { requestTurn("turn requested after last sentence finished (no word callback)") }
         guard holding else { return }
         Highlight.shared.clear()
@@ -354,6 +356,7 @@ final class Reader: ObservableObject {
     private func finishDocument(_ why: String) {
         ended = true; advanceOnAppend = false
         appLog("end of document: \(why)")
+        SelfTest.shared.documentEnded()
     }
 
     private func windowGone() {

@@ -249,7 +249,7 @@ final class ControlBarController: ObservableObject {
     func toggle() { isVisible ? hide() : show() }
 
     func show() {
-        guard !isVisible, let speaker else { return }
+        guard !isVisible, !SelfTest.shared.active, let speaker else { return }   // --selftest-pages runs without UI (nothing to click by accident)
         if panel == nil { buildPanel(speaker) }
         guard let panel else { return }
         isVisible = true

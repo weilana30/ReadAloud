@@ -59,6 +59,7 @@ struct ReadAloudApp: App {
                 DispatchQueue.main.asyncAfter(deadline: .now() + at) { appLog("debug-speed: \(v)"); s.speed = v }
             }
         }
+        SelfTest.configure(args: args, speaker: s)
         if args.contains("--render-book") { Reader.shared.debugForceBook() }
         if let i = args.firstIndex(of: "--debug-close-after"), i + 1 < args.count, let secs = Double(args[i + 1]) {
             DispatchQueue.main.asyncAfter(deadline: .now() + secs) {

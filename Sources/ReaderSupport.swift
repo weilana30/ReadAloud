@@ -21,6 +21,7 @@ extension Reader {
 
     /// Refreshes title/frame; nil if the window no longer exists.
     static func currentWindow(_ t: ReadTarget) -> ReadTarget? {
+        if t.windowID == 0, ProcessInfo.processInfo.environment["READALOUD_FAKE_PAGES"] != nil { return t }   // --selftest-pages: no window
         let list = (CGWindowListCopyWindowInfo([.optionIncludingWindow], t.windowID) as? [[String: Any]]) ?? []
         guard let w = list.compactMap(windowInfo).first else { return nil }
         var n = t; n.frame = w.frame; if let ti = w.title, !ti.isEmpty { n.title = ti }
@@ -29,6 +30,7 @@ extension Reader {
 
     /// AX first; if it yields fewer than ~40 words, OCR the window.
     static var fakeIndex = 0
+    static var fakePages: Bool { ProcessInfo.processInfo.environment["READALOUD_FAKE_PAGES"] != nil }
     /// Why the last fetchChunk returned nil (a user-facing message); only meaningful right after a nil result.
     static var fetchIssue = "Nothing to read here"
     /// `early` (OCR only) receives the first complete sentences of the page as soon as a fast top-band pass has read them.
@@ -126,6 +128,7 @@ extension Reader {
     }
 
     static func fingerprint(_ t: ReadTarget, source: String) async -> Fingerprint {
+        if fakePages { return Fingerprint(pixels: nil, text: "fake") }   // test hook: the real window never changes, and must not look like the user moving
         if source == "ax" {
             let c = AXTextSource.visibleText(pid: t.pid, windowTitle: t.title, windowFrame: t.frame).first
             return Fingerprint(pixels: nil, text: c.map { "\($0.text.prefix(200))|\(Int($0.frame.minX)),\(Int($0.frame.minY))" } ?? "")
@@ -135,7 +138,8 @@ extension Reader {
 
     /// Fingerprint of an already fetched AX chunk (same format as fingerprint(), without walking the tree again).
     static func axFingerprint(_ c: Chunk) -> Fingerprint {
-        Fingerprint(pixels: nil, text: c.paras.first.map { "\($0.prefix(200))|\(Int(c.frames.first??.minX ?? 0)),\(Int(c.frames.first??.minY ?? 0))" } ?? "")
+        if fakePages { return Fingerprint(pixels: nil, text: "fake") }
+        return Fingerprint(pixels: nil, text: c.paras.first.map { "\($0.prefix(200))|\(Int(c.frames.first??.minX ?? 0)),\(Int(c.frames.first??.minY ?? 0))" } ?? "")
     }
 
     static func diff(_ a: [UInt8], _ b: [UInt8]) -> Double {
