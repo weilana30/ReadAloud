@@ -116,20 +116,42 @@ private struct SectionLabel: View {
 
 // MARK: Popover
 
+private struct PrimaryButton: View {
+    let symbol: String, title: String
+    var prominent = true
+    let action: () -> Void
+    @State private var hover = false
+    var body: some View {
+        HStack(spacing: 7) {
+            Image(systemName: symbol).font(.system(size: 15, weight: .semibold))
+            Text(title).font(.system(size: 13, weight: .semibold))
+        }
+        .foregroundStyle(prominent ? Color.white : Color.accentColor)
+        .frame(maxWidth: .infinity).frame(height: 36)
+        .background(RoundedRectangle(cornerRadius: 9, style: .continuous)
+            .fill(prominent ? Color.accentColor.opacity(hover ? 0.85 : 1) : Color.accentColor.opacity(hover ? 0.2 : 0.12)))
+        .contentShape(Rectangle())
+        .onHover { h in withAnimation(uiAnimation()) { hover = h } }
+        .onTapGesture(perform: action)
+        .accessibilityElement(children: .combine).accessibilityAddTraits(.isButton)
+    }
+}
+
 struct PopoverView: View {
     @StateObject private var perms = PermissionsModel.shared
     @ObservedObject var speaker: Speaker
-    @ObservedObject private var bar = ControlBarController.shared
     @ObservedObject private var reader = Reader.shared
     @ObservedObject private var highlight = Highlight.shared
-    var demo = false                    // offscreen rendering: fake quick apps, forced voice tip, solid background
-    @State private var showVoices = false
+    var demo = false                    // offscreen rendering: solid background, plain stand-ins for system menus
     @State private var loginOn = SMAppService.mainApp.status == .enabled
     @State private var loginMessage: String?
+    @State private var gearHover = false
 
     private var playing: Bool { speaker.isSpeaking && !speaker.isPaused }
-    private var apps: [String] { demo ? ["Kindle", "Preview"] : reader.quickApps.map(\.appName) }
-    private var currentVoice: VoiceInfo? { speaker.voices.first { $0.id == speaker.voiceID } }
+    private var loaded: Bool { speaker.isSpeaking || speaker.isPaused }
+    private var voiceChoices: [VoiceInfo] { VoiceCuration.top(speaker.voices, selected: speaker.voiceID) }
+    private var currentVoice: VoiceInfo? { voiceChoices.first { $0.id == speaker.voiceID } }
+    private var robotic: Bool { !voiceChoices.contains { $0.qualityRank >= 2 } }
 
     private var headline: String {
         if let n = speaker.notice { return n }
@@ -138,51 +160,54 @@ struct PopoverView: View {
             guard let app = reader.readingApp else { return "Reading selection" }
             return "Reading \(app)" + (reader.pageNo.map { " — page \($0)" } ?? "")
         }
-        return speaker.statusMessage ?? "Idle"
+        return speaker.statusMessage ?? "Ready"
     }
     private var problem: Bool { speaker.notice != nil || (!speaker.isSpeaking && speaker.statusMessage != nil && !headline.hasPrefix("Reading")) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
+            PrimaryButton(symbol: loaded ? "macwindow" : "play.circle.fill",
+                          title: loaded ? "Read another window…" : "Start reading", prominent: !loaded, action: start)
+                .padding(.top, 10)
+            Text("Tip: select text and press ⌥ Esc").font(.system(size: 11)).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity).padding(.top, 6)
             Divider().padding(.vertical, 8)
-            SectionLabel("Read")
-            Row(symbol: "macwindow", title: "Read a window…") { Reader.shared.readWindowPicker() }
-            Row(symbol: "text.cursor", title: "Read selection", trailing: "⌥ Esc") { Reader.shared.readSelection() }
-            ForEach(Array(apps.enumerated()), id: \.offset) { _, name in
-                Row(symbol: "book", title: "Read \(name)") {
-                    if let w = reader.quickApps.first(where: { $0.appName == name }) { Reader.shared.read(picked: w) }
+            voiceRow
+            if robotic {
+                Button(action: Self.openVoiceSettings) {
+                    Text("These voices sound robotic. Get natural ones free\u{00A0}→").font(.system(size: 11)).foregroundStyle(.secondary)
+                        .multilineTextAlignment(.leading)
                 }
+                .buttonStyle(.plain).padding(.horizontal, 8).padding(.bottom, 4)
             }
-            SectionLabel("Voice & speed")
-            Row(symbol: "person.wave.2", title: currentVoice?.name ?? "Voice",
-                trailing: (currentVoice?.quality ?? "") + (showVoices ? "  ⌃" : "  ⌄")) {
-                withAnimation(uiAnimation()) { showVoices.toggle() }
-            }
-            if showVoices { voiceList }
-            if demo || !speaker.hasNaturalVoice { voiceTip }
             HStack(spacing: 8) {
                 Image(systemName: "gauge.with.dots.needle.33percent").frame(width: 18).foregroundStyle(.secondary)
                 SpeedSlider(value: $speaker.speed)
                 Text(String(format: "%.2f×", speaker.speed)).font(.system(size: 12)).monospacedDigit().frame(width: 44, alignment: .trailing)
             }
             .padding(.horizontal, 8).frame(height: 28)
-            SectionLabel("Display")
-            SwitchRow(symbol: "rectangle.bottomthird.inset.filled", title: "Show control bar", isOn: bar.isVisible) { _ in bar.toggle() }
-            SwitchRow(symbol: "highlighter", title: "Highlight sentence", isOn: highlight.enabled) { highlight.enabled = $0 }
             if demo || perms.missing { permissions }
-            SectionLabel("App")
-            SwitchRow(symbol: "power", title: "Launch at login", isOn: loginOn, set: setLogin)
             if let loginMessage {
-                Text(loginMessage).font(.system(size: 11)).foregroundStyle(.secondary).padding(.horizontal, 8).padding(.vertical, 2)
+                Text(loginMessage).font(.system(size: 11)).foregroundStyle(.secondary).padding(.horizontal, 8).padding(.top, 4)
             }
-            Row(symbol: "xmark.circle", title: "Quit Read Aloud") { NSApplication.shared.terminate(nil) }
+            footer
         }
         .padding(10)
         .frame(width: 300)
         .background { if demo { Color(nsColor: .windowBackgroundColor) } }
-        .onAppear { perms.startPolling(); reader.refreshQuickApps(); loginOn = SMAppService.mainApp.status == .enabled }
+        .onAppear {
+            perms.startPolling(); reader.refreshQuickApps(); loginOn = SMAppService.mainApp.status == .enabled
+            if !demo, !VoiceCuration.ranked(speaker.voices).contains(where: { $0.id == speaker.voiceID }),
+               let best = VoiceCuration.ranked(speaker.voices).first { speaker.voiceID = best.id }
+        }
         .onDisappear { perms.stopPolling() }
+    }
+
+    private func start() {
+        // Close the popover first so the window picker (and the target window) are not covered by it.
+        NSApp.keyWindow?.orderOut(nil)
+        Reader.shared.readWindowPicker()
     }
 
     private var header: some View {
@@ -195,34 +220,70 @@ struct PopoverView: View {
                 }
             }
             Spacer(minLength: 4)
-            transport("backward.fill", "Previous sentence") { speaker.back() }
-            transport(playing ? "pause.fill" : "play.fill", playing ? "Pause" : "Play") { speaker.togglePlayPause() }
-            transport("forward.fill", "Next sentence") { speaker.forward() }
+            if loaded || demo {
+                TransportButton(symbol: "backward.fill", label: "Previous sentence") { speaker.back() }
+                TransportButton(symbol: playing ? "pause.fill" : "play.fill", label: playing ? "Pause" : "Play") { speaker.togglePlayPause() }
+                TransportButton(symbol: "forward.fill", label: "Next sentence") { speaker.forward() }
+            }
         }
         .padding(.horizontal, 8).padding(.top, 2)
     }
 
-    private func transport(_ symbol: String, _ label: String, _ action: @escaping () -> Void) -> some View {
-        TransportButton(symbol: symbol, label: label, action: action)
+    private var voiceLabel: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "person.wave.2").frame(width: 18).foregroundStyle(.secondary)
+            Text(currentVoice.map(VoiceCuration.label) ?? "Voice")
+            Spacer(minLength: 4)
+            Image(systemName: "chevron.up.chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
+        }
+        .font(.system(size: 13))
+        .padding(.horizontal, 8).frame(height: 28)
+        .contentShape(Rectangle())
     }
 
-    private var voiceList: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(speaker.voiceGroups) { g in
-                    Text(g.title).font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary).padding(.top, 6).padding(.horizontal, 8)
-                    ForEach(g.voices) { v in
-                        Row(symbol: v.id == speaker.voiceID ? "checkmark" : "circle.fill", title: v.name, trailing: v.quality,
-                            tint: v.id == speaker.voiceID ? .accentColor : .clear) { speaker.voiceID = v.id; speaker.preview() }
+    @ViewBuilder private var voiceRow: some View {
+        if demo {
+            voiceLabel
+        } else {
+            Menu {
+                ForEach(voiceChoices) { v in
+                    Button {
+                        speaker.voiceID = v.id; speaker.preview()
+                    } label: {
+                        if v.id == speaker.voiceID { Label(VoiceCuration.label(v), systemImage: "checkmark") } else { Text(VoiceCuration.label(v)) }
                     }
                 }
-            }
+            } label: { voiceLabel }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden)
         }
-        .frame(height: 180)
     }
 
-    private var voiceTip: some View {
-        Row(symbol: "sparkles", title: "Download a natural voice for free", trailing: "↗", action: Self.openVoiceSettings)
+    private var gearIcon: some View {
+        Image(systemName: "gearshape").font(.system(size: 13)).foregroundStyle(.secondary)
+            .frame(width: 28, height: 28)
+            .background(Circle().fill(Color.primary.opacity(gearHover ? 0.12 : 0)))
+            .contentShape(Circle())
+            .onHover { gearHover = $0 }
+    }
+
+    private var footer: some View {
+        HStack {
+            Spacer()
+            if demo {
+                gearIcon
+            } else {
+                Menu {
+                    Toggle("Highlight words", isOn: Binding(get: { highlight.enabled }, set: { highlight.enabled = $0 }))
+                    Toggle("Launch at login", isOn: Binding(get: { loginOn }, set: { setLogin($0) }))
+                    Button("Get more natural voices…", action: Self.openVoiceSettings)
+                    Divider()
+                    Button("Quit Read Aloud") { NSApplication.shared.terminate(nil) }
+                } label: { gearIcon }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .accessibilityLabel("Settings")
+            }
+        }
+        .padding(.top, 4)
     }
 
     private static func openVoiceSettings() {
