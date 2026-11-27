@@ -48,6 +48,12 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     var onSentenceStart: ((Int, String) -> Void)?
     /// Called (main thread) for each word about to be spoken: range within the current sentence string (UTF-16).
     var onWord: ((NSRange) -> Void)?
+    /// Same as onWord but also carries the sentence index (Reader uses it to spot the last word of a page).
+    var onWordAt: ((Int, NSRange) -> Void)?
+    /// Called (main thread) when "next paragraph" is requested while already in the last loaded paragraph.
+    var onNeedNext: (() -> Void)?
+    private var paraStart: (para: Int, at: Date) = (-1, .distantPast)
+    private var lastBackTap = Date.distantPast
     /// Called (main thread) when the queue has played to its end (no more sentences to speak).
     var onQueueEnd: (() -> Void)?
     private var currentUtterance: AVSpeechUtterance?
@@ -172,6 +178,7 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         paragraphs = items.map(\.paragraph)
         sentenceCount = sentences.count
         currentIndex = 0
+        paraStart = (-1, .distantPast); lastBackTap = .distantPast
         currentSentence = sentences.first ?? ""
         currentWordRange = nil
         isSpeaking = false
@@ -188,17 +195,40 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         if endedAtEnd && !isPaused { speak(at: old) }
     }
 
-    /// Jump to the start of the current paragraph, or of the previous one if already at a paragraph start.
+    /// Back button: start of the current paragraph; if that start was just reached (< 2 s) or back was tapped again within 1.5 s, the previous paragraph.
     func previousParagraph() {
         guard !sentences.isEmpty else { return }
-        let p = paragraphs[currentIndex]
+        let now = Date(), p = paragraphs[currentIndex]
         var start = currentIndex
         while start > 0 && paragraphs[start - 1] == p { start -= 1 }
-        if start == currentIndex && start > 0 {
+        let recent = (paraStart.para == p && now.timeIntervalSince(paraStart.at) < 2) || now.timeIntervalSince(lastBackTap) < 1.5
+        lastBackTap = now
+        if recent && start > 0 {
             let pp = paragraphs[start - 1]
             while start > 0 && paragraphs[start - 1] == pp { start -= 1 }
         }
+        notice = nil
         speak(at: start)
+    }
+
+    /// Forward button: start of the next paragraph; in the last loaded paragraph, asks Reader for the next page.
+    func nextParagraph() {
+        guard !sentences.isEmpty else { return }
+        let p = paragraphs[currentIndex]
+        if let n = (currentIndex + 1..<sentences.count).first(where: { paragraphs[$0] != p }) { notice = nil; speak(at: n) }
+        else { onNeedNext?() }
+    }
+
+    /// Jump to a queued sentence and play (also when paused).
+    func jump(to i: Int) {
+        guard i >= 0, i < sentences.count else { return }
+        notice = nil
+        speak(at: i)
+    }
+
+    /// Silences speech but keeps the queue; the next append() starts playing again (used while the next page loads after a skip).
+    func hold() {
+        stopCurrent(); isSpeaking = false; isPaused = false; currentWordRange = nil; endedAtEnd = true
     }
 
     /// Stops at the next word boundary (or immediately if idle), then calls completion on the main thread.
@@ -243,12 +273,6 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         speak(at: currentIndex + 1)
     }
 
-    /// Jump by a number of sentences (clamped); used for the "previous paragraph" approximation.
-    func skip(by n: Int) {
-        guard !sentences.isEmpty else { return }
-        speak(at: min(sentences.count - 1, max(0, currentIndex + n)))
-    }
-
     func preview() {
         load(text: "Hello, this is a preview of the selected voice at the current speed.")
         play()
@@ -261,7 +285,10 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
     private func speak(at index: Int) {
         stopCurrent()
+        if synth.isPaused { synth.continueSpeaking() }
         guard index < sentences.count else { finish(); return }
+        if index == 0 || paragraphs[index - 1] != paragraphs[index] { paraStart = (paragraphs[index], Date()) }
+        else if paragraphs[index] != paraStart.para { paraStart = (paragraphs[index], .distantPast) }
         let text = sentences[index]
         let u = AVSpeechUtterance(string: text)
         u.voice = AVSpeechSynthesisVoice(identifier: voiceID)
@@ -300,6 +327,7 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
             guard utterance === self.currentUtterance else { return }
             self.currentWordRange = range
             self.onWord?(range)
+            self.onWordAt?(self.currentIndex, range)
             if self.pendingStop != nil { self.firePendingStop() }
         }
     }

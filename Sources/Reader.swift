@@ -11,7 +11,14 @@ struct ReadTarget {
 }
 
 /// Per-queued-sentence bookkeeping; `frame` (global screen coords) is kept for the later highlight overlay.
-struct ChunkMeta { let norm: String; let source: String; let chunk: Int; let frame: CGRect?; var words: [SourceWord] = []; var win: CGRect = .zero }
+struct ChunkMeta {
+    let norm: String; let source: String; let chunk: Int; let frame: CGRect?; var words: [SourceWord] = []; var win: CGRect = .zero
+    var text = ""
+    var partial = false          // trailing unterminated sentence of a page (its remainder is on the next page)
+    var lastLoc: Int?            // UTF-16 offset of the final word inside `text`
+    var lastWord = ""
+}
+typealias QItem = (text: String, para: Int, frame: CGRect?, partial: Bool)
 
 /// `words`/`win`: on-screen word boxes (or AX elements) and the window frame they were captured in, for word highlighting.
 struct Chunk { var paras: [String]; var frames: [CGRect?]; var source: String; var words: [SourceWord] = []; var win: CGRect = .zero }
@@ -41,19 +48,20 @@ final class Reader: ObservableObject {
         }
     }
     /// Auto-turn is off and the current page has been read to its end; waiting for the user to turn the page.
-    private var holding = false
+    var holding = false
     var hasTarget: Bool { target != nil }
 
-    private var gen = 0
-    private var target: ReadTarget?
-    private var meta: [ChunkMeta] = []
-    private var chunkNo = 0, paraCounter = 0, onScreenChunk = 1
-    private var carry: (text: String, para: Int, frame: CGRect?)?
-    private var fetching = false, ended = false, ticking = false
+    var gen = 0
+    var target: ReadTarget?
+    var meta: [ChunkMeta] = []
+    var chunkNo = 0, paraCounter = 0, onScreenChunk = 1
+    var fetching = false, ended = false, ticking = false
+    var advanceOnAppend = false
+    private var turnAt = Date()
     private var lastSource = "ax"
     private var expectUntil = Date.distantPast
     private var lastFP: Fingerprint?
-    private var speakerGen = -1
+    var speakerGen = -1
     private var lastSel: String?
     private var timer: Timer?
     private var hooked = false
@@ -106,7 +114,7 @@ final class Reader: ObservableObject {
     }
 
     func cancel() {
-        gen += 1; target = nil; timer?.invalidate(); timer = nil; fetching = false; holding = false
+        gen += 1; target = nil; timer?.invalidate(); timer = nil; fetching = false; holding = false; advanceOnAppend = false
         readingApp = nil; pageNo = nil; isBookLike = false; Highlight.shared.clear()
     }
 
@@ -145,16 +153,18 @@ final class Reader: ObservableObject {
         }
     }
 
-    private func begin(_ c: Chunk, fp: Fingerprint, useSaved: Bool) {
+    func begin(_ c: Chunk, fp: Fingerprint, useSaved: Bool, startWord: Int? = nil) {
         guard let speaker, let t = target else { return }
-        meta = []; chunkNo = 1; onScreenChunk = 1; paraCounter = 0; carry = nil; ended = false; fetching = false
+        meta = []; chunkNo = 1; onScreenChunk = 1; paraCounter = 0; ended = false; fetching = false; advanceOnAppend = false
         lastSource = c.source; lastFP = fp
         var items = ingest(c, first: true).items
-        if items.isEmpty, let cr = carry { items = [cr]; carry = nil; ended = true }   // single unterminated sentence
         guard !items.isEmpty else { fail("Nothing to read here"); return }
         readingApp = t.appName; pageNo = Reader.bookIDs.contains(t.bundleID ?? "") ? 1 : nil
         isBookLike = Reader.pagedIDs.contains(t.bundleID ?? ""); holding = false
-        if useSaved, let saved = UserDefaults.standard.dictionary(forKey: posKey(t)), let s = saved["s"] as? String,
+        if let w = startWord, let k = Reader.sentenceOfWord(w, texts: items.map(\.text), words: c.words), k > 0 {
+            appLog("jump: starting at sentence \(k) of visible text")
+            items.removeFirst(k)
+        } else if startWord == nil, useSaved, let saved = UserDefaults.standard.dictionary(forKey: posKey(t)), let s = saved["s"] as? String,
            let i = items.firstIndex(where: { Reader.norm($0.text) == Reader.norm(s) }), i > 0 {
             appLog("resume: starting at saved sentence #\(i) of visible text")
             items.removeFirst(i)
@@ -162,6 +172,7 @@ final class Reader: ObservableObject {
         meta = []; register(items, c)
         speaker.load(items: items.map { SpeakItem(text: $0.text, paragraph: $0.para) })
         speakerGen = speaker.loadGeneration
+        ClickJump.shared.start()
         lastSel = Reader.axSelection(pid: t.pid)
         appLog("reading \(t.appName) '\(t.title ?? "")' source=\(c.source) chunk=1 sentences=\(items.count)")
         speaker.play(); ControlBarController.shared.show()
@@ -169,41 +180,58 @@ final class Reader: ObservableObject {
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
     }
 
-    private func register(_ items: [(text: String, para: Int, frame: CGRect?)], _ c: Chunk) {
-        meta += items.map { ChunkMeta(norm: Reader.norm($0.text), source: c.source, chunk: chunkNo, frame: $0.frame, words: c.words, win: c.win) }
+    func register(_ items: [QItem], _ c: Chunk) {
+        meta += items.map { it in
+            let last = WordMapper.tokenize(it.text).last { !$0.norm.isEmpty }
+            return ChunkMeta(norm: Reader.norm(it.text), source: c.source, chunk: chunkNo, frame: it.frame, words: c.words, win: c.win,
+                             text: it.text, partial: it.partial, lastLoc: last?.range.location, lastWord: last?.text ?? "")
+        }
     }
 
-    // MARK: Chunk processing (dedupe, paragraph numbering, cross-page sentence joining)
+    // MARK: Chunk processing (dedupe, paragraph numbering, split sentences)
 
     static func norm(_ s: String) -> String { String(s.lowercased().filter { $0.isLetter || $0.isNumber }) }
     private static let terminals = Set(".!?…\"”’)»")
 
     /// `novel` is false when nothing new remained after removing the overlap with what was already queued.
-    private func ingest(_ c: Chunk, first: Bool) -> (items: [(text: String, para: Int, frame: CGRect?)], novel: Bool, dropped: Int) {
-        var s: [(text: String, para: Int, frame: CGRect?)] = []
+    /// A trailing unterminated sentence is returned as its own item with `partial` set (spoken up to the page's last word);
+    /// the next page's first fragment is then spoken as the remainder, with any scrolled overlap of the fragment removed.
+    private func ingest(_ c: Chunk, first: Bool) -> (items: [QItem], novel: Bool, dropped: Int) {
+        var s: [QItem] = []
         for (i, p) in c.paras.enumerated() {
-            for sent in Speaker.split(p) { s.append((sent, paraCounter + i, c.frames[i])) }
+            for sent in Speaker.split(p) { s.append((sent, paraCounter + i, c.frames[i], false)) }
         }
         var dropped = 0
         if !first {
-            let q = meta.suffix(60).map(\.norm), n = s.map { Reader.norm($0.text) }
+            var qm = Array(meta.suffix(60))
+            let frag = qm.last?.partial == true ? qm.removeLast() : nil
+            let q = qm.map(\.norm), n = s.map { Reader.norm($0.text) }
             for k in stride(from: min(q.count, n.count), through: 1, by: -1) where Array(q.suffix(k)) == Array(n.prefix(k)) {
                 dropped = k; break
             }
             s.removeFirst(dropped)
+            if let frag, let f = s.first, Reader.norm(f.text).hasPrefix(frag.norm) {   // scrolled overlap: the fragment is repeated at the top
+                if let rest = Reader.dropWords(f.text, normPrefix: frag.norm) { s[0].text = rest } else { s.removeFirst() }
+                dropped += 1
+            }
         }
         let novel = !s.isEmpty
-        if let cr = carry, novel {
-            if Reader.norm(s[0].text).hasPrefix(Reader.norm(cr.text)) { /* AX overlap: s[0] is the full sentence */ }
-            else { s[0].text = cr.text + " " + s[0].text; s[0].frame = cr.frame ?? s[0].frame }
-            carry = nil
-        }
         paraCounter += c.paras.count
-        if let last = s.last, let ch = last.text.last, !Reader.terminals.contains(ch), !Reader.isHeading(last.text, in: c) { carry = last; s.removeLast() }
+        if let last = s.last, let ch = last.text.last, !Reader.terminals.contains(ch), !Reader.isHeading(last.text, in: c) { s[s.count - 1].partial = true }
         return (s, novel, dropped)
     }
 
-    /// A short, capitalised, unterminated last paragraph that follows a finished one is a heading: speak it alone instead of joining it to the next page.
+    /// `text` without its leading words whose normalised form makes up `normPrefix`; nil if nothing is left.
+    private static func dropWords(_ text: String, normPrefix: String) -> String? {
+        var acc = ""
+        for t in WordMapper.tokenize(text) {
+            if acc.count >= normPrefix.count { return String(text[Range(NSRange(location: t.range.location, length: (text as NSString).length - t.range.location), in: text)!]) }
+            acc += t.norm
+        }
+        return nil
+    }
+
+    /// A short, capitalised, unterminated last paragraph that follows a finished one is a heading: speak it alone, not as a split sentence.
     private static func isHeading(_ text: String, in c: Chunk) -> Bool {
         guard c.paras.count > 1, let p = c.paras.last?.trimmingCharacters(in: .whitespacesAndNewlines), p == text,
               let prev = c.paras[c.paras.count - 2].last, terminals.contains(prev),
@@ -211,42 +239,53 @@ final class Reader: ObservableObject {
         return p.split(whereSeparator: \.isWhitespace).count <= 10
     }
 
-    // MARK: Prefetch / page turning
+    // MARK: Page turning (only once the last on-page word has started being spoken)
 
     private func sentenceStarted(_ i: Int, _ text: String) {
         guard let speaker, speaker.loadGeneration == speakerGen, i < meta.count, let t = target else { return }
         let m = meta[i]
-        appLog("spoken #\(i) src=\(m.source) chunk=\(m.chunk): \(text.prefix(70))")
+        appLog("spoken #\(i) src=\(m.source) chunk=\(m.chunk)\(m.partial ? " (split)" : ""): \(text.prefix(70))")
         UserDefaults.standard.set(["s": text, "i": i], forKey: posKey(t))
         if !fetching && m.chunk == onScreenChunk {
             Highlight.shared.begin(id: i, sentence: text, words: m.words, win: m.win, windowID: t.windowID, frame: m.frame)
         } else { Highlight.shared.clear() }   // page is being turned / content on screen is not this sentence's page
-        if !fetching && !ended && !holding && i >= meta.count - 2 {
-            if autoTurnPages || !isBookLike { prefetch() } else { holdAtEndOfPage() }
-        }
     }
 
-    /// Auto-turn is off: let the last sentences of this page play, then pause quietly (see queueEnded).
-    private func holdAtEndOfPage() {
-        holding = true
-        if let cr = carry, let speaker {
-            carry = nil
-            meta.append(ChunkMeta(norm: Reader.norm(cr.text), source: lastSource, chunk: chunkNo, frame: cr.frame))
-            speaker.append(items: [SpeakItem(text: cr.text, paragraph: cr.para)])
-        }
-        appLog("auto-turn off: holding at end of page \(chunkNo)")
+    /// Word callback: the final word of the last queued sentence is the last word on the page.
+    private func wordStarted(_ i: Int, _ r: NSRange) {
+        guard let speaker, speaker.loadGeneration == speakerGen, target != nil, !fetching, !ended, !holding,
+              i == meta.count - 1, i == speaker.sentenceCount - 1, let loc = meta[i].lastLoc, r.location + r.length > loc else { return }
+        requestTurn("turn requested at word '\(meta[i].lastWord)' (last on page)")
+    }
+
+    /// Turns the page (or, with auto-turn off on a book/PDF, holds at the end of the page).
+    private func requestTurn(_ why: String) {
+        if autoTurnPages || !isBookLike { appLog(why); prefetch() }
+        else { holding = true; appLog("auto-turn off: holding at end of page \(chunkNo) (\(why))") }
     }
 
     private func queueEnded() {
-        guard holding, target != nil, let speaker, speaker.loadGeneration == speakerGen else { return }
+        guard target != nil, let speaker, speaker.loadGeneration == speakerGen else { return }
+        if !holding && !fetching && !ended { requestTurn("turn requested after last sentence finished (no word callback)") }
+        guard holding else { return }
         Highlight.shared.clear()
         speaker.notice = "End of page — turn the page to continue"
         appLog("end of page: paused, waiting for the user to turn the page")
     }
 
+    /// Forward skip in the last loaded paragraph: silence now, turn the page right away, and play from the first new sentence.
+    func skipToNextChunk() {
+        guard let speaker, target != nil, speaker.loadGeneration == speakerGen, !ended else { return }
+        advanceOnAppend = true
+        if fetching { return }
+        appLog("skip: next paragraph is on the next page, turning now")
+        holding = false; speaker.notice = nil; speaker.hold()
+        prefetch()
+    }
+
     private func prefetch() {
         guard let t0 = target else { return }
-        fetching = true
+        fetching = true; turnAt = Date()
         Highlight.shared.clear()
         let g = gen, ocr = lastSource == "ocr"
         expectUntil = Date().addingTimeInterval(10)
@@ -257,7 +296,7 @@ final class Reader: ObservableObject {
                 DispatchQueue.main.async { if g == self.gen { self.speaker?.notice = "Turning pages needs Accessibility permission"; PermissionsModel.shared.refresh() } }
             }
             if ProcessInfo.processInfo.environment["READALOUD_FAKE_PAGES"] != nil { path = "fake" }
-            else if ocr { path = await Reader.turnOCRPage(t) } else { Reader.postKey(Reader.pageKey(t), pid: t.pid); try? await Task.sleep(nanoseconds: 300_000_000); path = "ax-key" }
+            else if ocr { path = await Reader.turnOCRPage(t) } else { Reader.postKey(Reader.pageKey(t), pid: t.pid); try? await Task.sleep(nanoseconds: 200_000_000); path = "ax-key" }
             let c = await Reader.fetchChunk(t)
             let fp = await Reader.fingerprint(t, source: c?.source ?? "ocr")
             DispatchQueue.main.async {
@@ -277,19 +316,16 @@ final class Reader: ObservableObject {
         if !r.novel { finishDocument("no new text after page turn (\(path))"); return }
         onScreenChunk = chunkNo
         register(r.items, c)
+        let old = speaker.sentenceCount, adv = advanceOnAppend
+        advanceOnAppend = false
         speaker.append(items: r.items.map { SpeakItem(text: $0.text, paragraph: $0.para) })
-        appLog("chunk \(chunkNo) src=\(c.source) path=\(path): +\(r.items.count) sentences, deduped \(r.dropped)")
-        if r.items.isEmpty { prefetch() }
+        if adv && speaker.isSpeaking && speaker.currentIndex < old { speaker.jump(to: old) }   // skip pressed while the page was already loading
+        appLog("chunk \(chunkNo) src=\(c.source) path=\(path): +\(r.items.count) sentences, deduped \(r.dropped), \(Int(Date().timeIntervalSince(turnAt) * 1000)) ms after turn request")
     }
 
     private func finishDocument(_ why: String) {
-        ended = true
+        ended = true; advanceOnAppend = false
         appLog("end of document: \(why)")
-        if let cr = carry, let speaker {
-            carry = nil
-            meta.append(ChunkMeta(norm: Reader.norm(cr.text), source: lastSource, chunk: chunkNo, frame: cr.frame))
-            speaker.append(items: [SpeakItem(text: cr.text, paragraph: cr.para)])
-        }
     }
 
     private func windowGone() {
@@ -332,6 +368,8 @@ final class Reader: ObservableObject {
         hooked = true
         speaker.onSentenceStart = { [weak self] i, t in self?.sentenceStarted(i, t) }
         speaker.onQueueEnd = { [weak self] in self?.queueEnded() }
+        speaker.onWordAt = { [weak self] i, r in self?.wordStarted(i, r) }
+        speaker.onNeedNext = { [weak self] in self?.skipToNextChunk() }
         let pause = { [weak self] (why: String) in
             guard let sp = self?.speaker, sp.isSpeaking, !sp.isPaused else { return }
             appLog("auto-pause: \(why)"); sp.pause()

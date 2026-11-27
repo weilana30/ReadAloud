@@ -31,6 +31,27 @@ struct ReadAloudApp: App {
             let name = args[i + 1]
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { Reader.shared.readApp(named: name) }
         }
+        // Debug: --debug-optclick "x,y,delaySeconds" posts a synthetic ⌥-click (global top-left coords) from this (permitted) process.
+        if let i = args.firstIndex(of: "--debug-optclick"), i + 1 < args.count {
+            let v = args[i + 1].split(separator: ",").compactMap { Double($0) }
+            if v.count == 3 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + v[2]) {
+                    let p = CGPoint(x: v[0], y: v[1])
+                    appLog("debug-optclick: posting at \(Int(p.x)),\(Int(p.y))")
+                    for t in [CGEventType.leftMouseDown, .leftMouseUp] {
+                        let e = CGEvent(mouseEventSource: nil, mouseType: t, mouseCursorPosition: p, mouseButton: .left)
+                        e?.flags = .maskAlternate; e?.post(tap: .cghidEventTap)
+                    }
+                }
+            }
+        }
+        // Debug: --debug-nav "n@1,p@4" taps next/previous paragraph at those seconds.
+        if let i = args.firstIndex(of: "--debug-nav"), i + 1 < args.count {
+            for step in args[i + 1].split(separator: ",") {
+                let a = step.split(separator: "@"); guard a.count == 2, let at = Double(a[1]) else { continue }
+                DispatchQueue.main.asyncAfter(deadline: .now() + at) { appLog("debug-nav: \(a[0])"); a[0] == "n" ? s.nextParagraph() : s.previousParagraph() }
+            }
+        }
         if args.contains("--render-book") { Reader.shared.debugForceBook() }
         if let i = args.firstIndex(of: "--debug-close-after"), i + 1 < args.count, let secs = Double(args[i + 1]) {
             DispatchQueue.main.asyncAfter(deadline: .now() + secs) {

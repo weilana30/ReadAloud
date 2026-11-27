@@ -170,7 +170,7 @@ struct PopoverView: View {
             PrimaryButton(symbol: loaded ? "macwindow" : "play.circle.fill",
                           title: loaded ? "Read another window…" : "Start reading", prominent: !loaded, action: start)
                 .padding(.top, 10)
-            Text("Tip: select text and press ⌥ Esc").font(.system(size: 11)).foregroundStyle(.secondary)
+            Text("⌥Esc reads a selection · ⌥-click jumps to a word").font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.8)
                 .frame(maxWidth: .infinity).padding(.top, 6)
             Divider().padding(.vertical, 8)
             if reader.isBookLike {
@@ -225,9 +225,9 @@ struct PopoverView: View {
             }
             Spacer(minLength: 4)
             if loaded || demo {
-                TransportButton(symbol: "backward.fill", label: "Previous sentence") { speaker.back() }
+                TransportButton(symbol: "backward.fill", label: "Previous paragraph") { speaker.previousParagraph() }
                 TransportButton(symbol: playing ? "pause.fill" : "play.fill", label: playing ? "Pause" : "Play") { speaker.togglePlayPause() }
-                TransportButton(symbol: "forward.fill", label: "Next sentence") { speaker.forward() }
+                TransportButton(symbol: "forward.fill", label: "Next paragraph") { speaker.nextParagraph() }
             }
         }
         .padding(.horizontal, 8).padding(.top, 2)

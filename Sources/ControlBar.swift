@@ -103,7 +103,6 @@ struct ControlBarView: View {
     @ObservedObject var reader: Reader = .shared
     var onClose: () -> Void = {}
     var solidBackdrop = false      // offscreen rendering cannot draw NSVisualEffectView
-    @State private var longPressed = false
 
     private var playing: Bool { speaker.isSpeaking && !speaker.isPaused }
     private var caption: String {
@@ -148,16 +147,14 @@ struct ControlBarView: View {
 
     var body: some View {
         HStack(spacing: 2) {
-            Button { if longPressed { longPressed = false } else { speaker.back() } } label: { Image(systemName: "backward.fill") }
-                .simultaneousGesture(LongPressGesture(minimumDuration: 0.5).onEnded { _ in
-                    longPressed = true; speaker.previousParagraph()
-                })
-                .help("Previous sentence (hold: start of paragraph)")
+            Button { speaker.previousParagraph() } label: { Image(systemName: "backward.fill") }
+                .help("Previous paragraph")
             Button { speaker.togglePlayPause() } label: {
                 Image(systemName: playing ? "pause.fill" : "play.fill")
                     .contentTransition(.symbolEffect(.replace))
             }
-            Button { speaker.forward() } label: { Image(systemName: "forward.fill") }
+            Button { speaker.nextParagraph() } label: { Image(systemName: "forward.fill") }
+                .help("Next paragraph")
 
             ZStack(alignment: .leading) {
                 captionText
@@ -364,8 +361,8 @@ final class ControlBarController: ObservableObject {
                   !(NSApp.keyWindow?.firstResponder is NSText) else { return e }
             switch e.keyCode {
             case 49: speaker.togglePlayPause()
-            case 123: speaker.back()
-            case 124: speaker.forward()
+            case 123: speaker.previousParagraph()
+            case 124: speaker.nextParagraph()
             case 126: speaker.speed = min(2.5, speaker.speed + 0.25)
             case 125: speaker.speed = max(0.5, speaker.speed - 0.25)
             default: return e
