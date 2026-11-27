@@ -52,6 +52,11 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
     /// Transient message shown instead of "Idle" (e.g. "Nothing to read here"); cleared by load(text:).
     @Published var statusMessage: String?
+    /// Persistent one-line problem/hint ("Window closed — paused"); shown in the popover and control bar; cleared by load and by resuming.
+    @Published var notice: String?
+
+    /// True if an Enhanced or Premium voice is installed.
+    var hasNaturalVoice: Bool { voices.contains { $0.qualityRank >= 2 } }
 
     var status: String {
         if let m = statusMessage, !isSpeaking && !isPaused { return m }
@@ -136,6 +141,7 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         loadGeneration += 1
         endedAtEnd = false
         statusMessage = nil
+        notice = nil
         sentences = items.map(\.text)
         paragraphs = items.map(\.paragraph)
         sentenceCount = sentences.count
@@ -185,6 +191,7 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     func play() {
         guard !sentences.isEmpty else { return }
         if isPaused {
+            notice = nil
             synth.continueSpeaking()
             isPaused = false
         } else if !isSpeaking {

@@ -9,9 +9,10 @@ private func barLog(_ m: String) {
     if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(d); try? h.close() } else { try? d.write(to: url) }
 }
 
-private func barAnimation() -> Animation {
-    NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? .linear(duration: 0.1) : .spring(response: 0.3, dampingFraction: 0.8)
+func uiAnimation() -> Animation? {
+    NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? nil : .easeInOut(duration: 0.25)
 }
+private func barAnimation() -> Animation? { uiAnimation() }
 
 private let speedPresets: [Double] = [0.8, 1.0, 1.25, 1.5, 1.75, 2.0]
 
@@ -130,6 +131,11 @@ struct ControlBarView: View {
     @State private var longPressed = false
 
     private var playing: Bool { speaker.isSpeaking && !speaker.isPaused }
+    private var caption: String {
+        if let n = speaker.notice { return n }
+        if let m = speaker.statusMessage, !speaker.isSpeaking { return m }
+        return speaker.currentSentence.isEmpty ? "Nothing to read" : speaker.currentSentence
+    }
     private var progress: Double {
         speaker.sentenceCount > 0 ? Double(speaker.currentIndex + 1) / Double(speaker.sentenceCount) : 0
     }
@@ -148,12 +154,12 @@ struct ControlBarView: View {
             Button { speaker.forward() } label: { Image(systemName: "forward.fill") }
 
             ZStack(alignment: .leading) {
-                Text(speaker.currentSentence.isEmpty ? "Nothing to read" : speaker.currentSentence)
+                Text(caption)
                     .id(speaker.currentIndex)
                     .transition(.opacity)
+                    .foregroundStyle(speaker.notice == nil && speaker.statusMessage == nil ? Color.secondary : Color.primary)
             }
             .font(.system(size: 12))
-            .foregroundStyle(.secondary)
             .lineLimit(1).truncationMode(.tail)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 8)

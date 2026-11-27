@@ -23,6 +23,9 @@ final class Reader: ObservableObject {
 
     weak var speaker: Speaker? { didSet { hookSpeaker() } }
     @Published private(set) var quickApps: [PickedWindow] = []
+    /// App being read (nil for a plain selection) and, for Kindle, the page number; drives the popover status line.
+    @Published private(set) var readingApp: String?
+    @Published private(set) var pageNo: Int?
 
     private var gen = 0
     private var target: ReadTarget?
@@ -52,7 +55,7 @@ final class Reader: ObservableObject {
                     appLog("read selection: \(sel.count) chars")
                     speaker.load(text: sel); speaker.play(); ControlBarController.shared.show()
                 } else if let t { self.start(t, useSaved: true) }
-                else { speaker.statusMessage = "Nothing to read here"; appLog("read: no target window") }
+                else { self.fail("Nothing to read here"); appLog("read: no target window") }
             }
         }
     }
@@ -85,7 +88,14 @@ final class Reader: ObservableObject {
         }
     }
 
-    func cancel() { gen += 1; target = nil; timer?.invalidate(); timer = nil; fetching = false }
+    func cancel() { gen += 1; target = nil; timer?.invalidate(); timer = nil; fetching = false; readingApp = nil; pageNo = nil; Highlight.shared.set(frame: nil) }
+
+    /// Surfaces a one-line problem in the popover status and the control bar caption.
+    private func fail(_ msg: String) {
+        speaker?.statusMessage = msg
+        speaker?.notice = nil
+        ControlBarController.shared.show()
+    }
 
     // MARK: Session
 
@@ -96,7 +106,8 @@ final class Reader: ObservableObject {
         speaker?.statusMessage = "Reading \(t0.appName)…"
         Task.detached {
             guard let t = Reader.currentWindow(t0), let c = await Reader.fetchChunk(t) else {
-                DispatchQueue.main.async { if g == self.gen { self.target = nil; self.speaker?.statusMessage = "Nothing to read here"; appLog("read: nothing found in \(t0.appName)") } }
+                let why = Reader.fetchIssue
+                DispatchQueue.main.async { if g == self.gen { self.target = nil; self.fail(why); appLog("read: \(why) (\(t0.appName))") } }
                 return
             }
             let fp = await Reader.fingerprint(t, source: c.source)
@@ -110,7 +121,8 @@ final class Reader: ObservableObject {
         lastSource = c.source; lastFP = fp
         var items = ingest(c, first: true).items
         if items.isEmpty, let cr = carry { items = [cr]; carry = nil; ended = true }   // single unterminated sentence
-        guard !items.isEmpty else { speaker.statusMessage = "Nothing to read here"; return }
+        guard !items.isEmpty else { fail("Nothing to read here"); return }
+        readingApp = t.appName; pageNo = Reader.kindleIDs.contains(t.bundleID ?? "") ? 1 : nil
         if useSaved, let saved = UserDefaults.standard.dictionary(forKey: posKey(t)), let s = saved["s"] as? String,
            let i = items.firstIndex(where: { Reader.norm($0.text) == Reader.norm(s) }), i > 0 {
             appLog("resume: starting at saved sentence #\(i) of visible text")
@@ -156,8 +168,16 @@ final class Reader: ObservableObject {
             carry = nil
         }
         paraCounter += c.paras.count
-        if let last = s.last, let ch = last.text.last, !Reader.terminals.contains(ch) { carry = last; s.removeLast() }
+        if let last = s.last, let ch = last.text.last, !Reader.terminals.contains(ch), !Reader.isHeading(last.text, in: c) { carry = last; s.removeLast() }
         return (s, novel, dropped)
+    }
+
+    /// A short, capitalised, unterminated last paragraph that follows a finished one is a heading: speak it alone instead of joining it to the next page.
+    private static func isHeading(_ text: String, in c: Chunk) -> Bool {
+        guard c.paras.count > 1, let p = c.paras.last?.trimmingCharacters(in: .whitespacesAndNewlines), p == text,
+              let prev = c.paras[c.paras.count - 2].last, terminals.contains(prev),
+              let first = p.first, first.isUppercase || first.isNumber, let end = p.last, !",;:-–—".contains(end) else { return false }
+        return p.split(whereSeparator: \.isWhitespace).count <= 10
     }
 
     // MARK: Prefetch / page turning
@@ -167,6 +187,7 @@ final class Reader: ObservableObject {
         let m = meta[i]
         appLog("spoken #\(i) src=\(m.source) chunk=\(m.chunk): \(text.prefix(70))")
         UserDefaults.standard.set(["s": text, "i": i], forKey: posKey(t))
+        Highlight.shared.set(frame: m.frame)
         if !fetching && !ended && i >= meta.count - 2 { prefetch() }
     }
 
@@ -178,6 +199,9 @@ final class Reader: ObservableObject {
         Task.detached {
             guard let t = Reader.currentWindow(t0) else { DispatchQueue.main.async { self.windowGone() }; return }
             let path: String
+            if ProcessInfo.processInfo.environment["READALOUD_FAKE_PAGES"] == nil && !Reader.ensurePostEvent() {
+                DispatchQueue.main.async { if g == self.gen { self.speaker?.notice = "Turning pages needs Accessibility permission"; PermissionsModel.shared.refresh() } }
+            }
             if ProcessInfo.processInfo.environment["READALOUD_FAKE_PAGES"] != nil { path = "fake" }
             else if ocr { path = await Reader.turnOCRPage(t) } else { Reader.postKey(Reader.pageKey(t), pid: t.pid); try? await Task.sleep(nanoseconds: 300_000_000); path = "ax-key" }
             let c = await Reader.fetchChunk(t)
@@ -194,6 +218,7 @@ final class Reader: ObservableObject {
         guard let speaker else { return }
         guard let c else { finishDocument("fetch failed"); return }
         chunkNo += 1; lastSource = c.source
+        if pageNo != nil { pageNo = chunkNo }
         let r = ingest(c, first: false)
         if !r.novel { finishDocument("no new text after page turn (\(path))"); return }
         register(r.items, c)
@@ -215,7 +240,7 @@ final class Reader: ObservableObject {
     private func windowGone() {
         fetching = false
         guard let speaker, !speaker.isPaused else { return }
-        appLog("window closed: pausing"); speaker.pause()
+        appLog("window closed: pausing"); speaker.pause(); speaker.notice = "Window closed — paused"
     }
 
     // MARK: Following the user, auto-pause

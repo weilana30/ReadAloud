@@ -17,11 +17,12 @@ struct ReadAloudApp: App {
 
     init() {
         _ = OCRTextSource.runDebugIfRequested()   // exits the process when a debug arg is present; must run before UI
-        // M4b: call `_ = WindowPicker.runDebugIfRequested()` here once it exists.
+        _ = WindowPicker.runDebugIfRequested()    // likewise (--list-windows, --render-picker)
         let s = Speaker()
         _speaker = StateObject(wrappedValue: s)
         let args = CommandLine.arguments
         ControlBarController.shared.attach(speaker: s)
+        Highlight.shared.attach(speaker: s)
         AXTextSource.startTracking()
         Reader.shared.speaker = s
         HotKeys.shared.register()
@@ -49,7 +50,10 @@ struct ReadAloudApp: App {
                 fflush(stdout); exit(0)
             }
         }
-        if let i = args.firstIndex(of: "--render-bar"), i + 1 < args.count {
+        if let i = args.firstIndex(of: "--render-popover"), i + 1 < args.count {
+            let path = args[i + 1]
+            DispatchQueue.main.async { renderPopover(path: path, speaker: s); exit(0) }
+        } else if let i = args.firstIndex(of: "--render-bar"), i + 1 < args.count {
             let path = args[i + 1]
             DispatchQueue.main.async { s.load(text: sampleText); renderControlBar(path: path, speaker: s); exit(0) }
         } else {
@@ -107,116 +111,5 @@ final class HotKeys {
                                      GetApplicationEventTarget(), 0, &ref)
         appLog("hotkey \(id) register status=\(st)")
         refs.append(ref)
-    }
-}
-
-final class PermissionsModel: ObservableObject {
-    @Published var accessibility = AXTextSource.isTrusted(prompt: false)
-    @Published var screenRecording = CGPreflightScreenCaptureAccess()
-    private var timer: Timer?
-
-    func refresh() {
-        accessibility = AXTextSource.isTrusted(prompt: false)
-        screenRecording = CGPreflightScreenCaptureAccess()
-    }
-    func startPolling() {
-        refresh(); timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.refresh() }
-    }
-    func stopPolling() { timer?.invalidate(); timer = nil }
-
-    func requestAccessibility() {
-        _ = AXTextSource.isTrusted(prompt: true)
-        open("Privacy_Accessibility")
-    }
-    func requestScreenRecording() {
-        _ = CGRequestScreenCaptureAccess()
-        open("Privacy_ScreenCapture")
-    }
-    private func open(_ pane: String) {
-        if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") { NSWorkspace.shared.open(u) }
-    }
-}
-
-struct PopoverView: View {
-    @StateObject private var perms = PermissionsModel()
-    @ObservedObject var speaker: Speaker
-    @ObservedObject private var bar = ControlBarController.shared
-    @ObservedObject private var reader = Reader.shared
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Read Aloud").font(.headline)
-            Text(speaker.status).font(.subheadline).foregroundStyle(.secondary)
-
-            Picker("Voice", selection: $speaker.voiceID) {
-                ForEach(speaker.voiceGroups) { group in
-                    Section(group.title) {
-                        ForEach(group.voices) { v in
-                            Text("\(v.name) (\(v.quality))").tag(v.id)
-                        }
-                    }
-                }
-            }
-
-            HStack {
-                Text("Speed")
-                Slider(value: $speaker.speed, in: 0.5...2.5, step: 0.05)
-                Text(String(format: "%.1f×", speaker.speed)).monospacedDigit().frame(width: 40, alignment: .trailing)
-            }
-
-            HStack(spacing: 16) {
-                Spacer()
-                Button { speaker.back() } label: { Image(systemName: "backward.fill") }
-                Button { speaker.togglePlayPause() } label: {
-                    Image(systemName: speaker.isSpeaking && !speaker.isPaused ? "pause.fill" : "play.fill")
-                }
-                Button { speaker.forward() } label: { Image(systemName: "forward.fill") }
-                Spacer()
-            }
-            .buttonStyle(.borderless)
-            .imageScale(.large)
-
-            Button("Read selection  (⌥⎋)") { Reader.shared.readSelection() }
-                .controlSize(.small)
-            Button("Read a window…") { Reader.shared.readWindowPicker() }
-                .controlSize(.small)
-            ForEach(reader.quickApps, id: \.windowID) { w in
-                Button("Read \(w.appName)") { Reader.shared.read(picked: w) }
-                    .controlSize(.small)
-            }
-
-            if !perms.accessibility || !perms.screenRecording {
-                Divider()
-                Text("Permissions…").font(.subheadline.bold())
-                if !perms.accessibility {
-                    Text("Accessibility is needed to read selected text and window contents.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Button("Grant Accessibility…") { perms.requestAccessibility() }.controlSize(.small)
-                }
-                if !perms.screenRecording {
-                    Text("Screen Recording is needed to read text from images (OCR).")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Button("Grant Screen Recording…") { perms.requestScreenRecording() }.controlSize(.small)
-                }
-                Divider()
-            }
-
-            Button(bar.isVisible ? "Hide control bar" : "Show control bar") { bar.toggle() }
-                .controlSize(.small)
-
-            HStack {
-                Button("Preview voice") { speaker.preview() }
-                Button("Debug: read sample") { speaker.load(text: sampleText); speaker.play() }
-            }
-            .controlSize(.small)
-
-            Divider()
-            Button("Quit") { NSApplication.shared.terminate(nil) }
-        }
-        .padding(12)
-        .frame(width: 300)
-        .onAppear { perms.startPolling(); reader.refreshQuickApps() }
-        .onDisappear { perms.stopPolling() }
     }
 }

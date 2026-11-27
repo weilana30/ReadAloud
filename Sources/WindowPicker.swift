@@ -15,8 +15,9 @@ struct PickedWindow: Codable, Equatable {
 
 private let excludedOwners: Set<String> = ["Window Server", "Dock", "Control Center", "Notification Center", "SystemUIServer", "Menubar", "Spotlight"]
 
+private var fadeDuration: Double { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.15 }
 private func pickerAnimation() -> Animation? {
-    NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.8)
+    uiAnimation()
 }
 
 // MARK: Window enumeration
@@ -41,7 +42,7 @@ private func cgWindows() -> [PickedWindow] {
     return out
 }
 
-private struct PickerItem: Identifiable {
+struct PickerItem: Identifiable {
     let picked: PickedWindow
     let sc: SCWindow?
     let icon: NSImage?
@@ -49,7 +50,7 @@ private struct PickerItem: Identifiable {
     var label: String { picked.title ?? picked.appName }
 }
 
-private func loadItems() async -> [PickerItem] {
+func loadItems() async -> [PickerItem] {
     let order = Dictionary(cgWindows().enumerated().map { ($1.windowID, $0) }, uniquingKeysWith: { a, _ in a })
     guard let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true) else { return [] }
     let me = ProcessInfo.processInfo.processIdentifier
@@ -64,7 +65,7 @@ private func loadItems() async -> [PickerItem] {
     return items.sorted { (order[$0.id] ?? .max) < (order[$1.id] ?? .max) }
 }
 
-private func captureThumb(_ w: SCWindow, width: Int = 480) async -> CGImage? {
+func captureThumb(_ w: SCWindow, width: Int = 480) async -> CGImage? {
     let filter = SCContentFilter(desktopIndependentWindow: w)
     let cfg = SCStreamConfiguration()
     cfg.width = width
@@ -75,7 +76,7 @@ private func captureThumb(_ w: SCWindow, width: Int = 480) async -> CGImage? {
 
 // MARK: Grid view
 
-private final class PickerModel: ObservableObject {
+final class PickerModel: ObservableObject {
     @Published var items: [PickerItem] = []
     @Published var thumbs: [CGWindowID: CGImage] = [:]
     var onPick: (PickerItem) -> Void = { _ in }
@@ -85,12 +86,12 @@ private final class PickerModel: ObservableObject {
 
 private struct VisualEffect: NSViewRepresentable {
     func makeNSView(context: Context) -> NSVisualEffectView {
-        let v = NSVisualEffectView(); v.material = .hudWindow; v.blendingMode = .behindWindow; v.state = .active; return v
+        let v = NSVisualEffectView(); v.material = .popover; v.blendingMode = .behindWindow; v.state = .active; return v
     }
     func updateNSView(_ v: NSVisualEffectView, context: Context) {}
 }
 
-private let gridColumns = 3, gridWidth: CGFloat = 780, cellHeight: CGFloat = 196, headerHeight: CGFloat = 58
+let gridColumns = 3, gridWidth: CGFloat = 780, cellHeight: CGFloat = 196, headerHeight: CGFloat = 58
 
 private struct PickerCell: View {
     let item: PickerItem
@@ -156,7 +157,7 @@ private struct HeaderButton: View {
     }
 }
 
-private struct PickerView: View {
+struct PickerView: View {
     @ObservedObject var model: PickerModel
     var solidBackdrop = false      // offscreen rendering cannot draw NSVisualEffectView
     var maxItems = Int.max
@@ -196,7 +197,7 @@ private struct PickerView: View {
     }
 }
 
-private func panelHeight(items: Int) -> CGFloat {
+func panelHeight(items: Int) -> CGFloat {
     let rows = max(1, (items + gridColumns - 1) / gridColumns)
     return min(660, max(260, headerHeight + 40 + CGFloat(rows) * cellHeight))
 }
@@ -305,7 +306,7 @@ final class WindowPicker {
         gridPanel = panel
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
-        NSAnimationContext.runAnimationGroup { $0.duration = 0.15; panel.animator().alphaValue = 1 }
+        NSAnimationContext.runAnimationGroup { $0.duration = fadeDuration; panel.animator().alphaValue = 1 }
         resignObserver = NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: panel, queue: .main) { [weak self] _ in
             self?.finish(nil)
         }
@@ -319,7 +320,7 @@ final class WindowPicker {
 
     private func fadeOutThenFinish(_ p: PickedWindow) {
         guard let panel = gridPanel else { finish(p); return }
-        NSAnimationContext.runAnimationGroup({ $0.duration = 0.15; panel.animator().alphaValue = 0 },
+        NSAnimationContext.runAnimationGroup({ $0.duration = fadeDuration; panel.animator().alphaValue = 0 },
                                              completionHandler: { [weak self] in self?.finish(p) })
     }
 
@@ -393,49 +394,5 @@ final class WindowPicker {
             ?? wins.first { saved.title != nil && $0.title == saved.title }
             ?? wins.max { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }
         return m
-    }
-
-    // MARK: Debug hooks
-
-    /// Handles `--list-windows` and `--render-picker <path.png>`; never returns when a flag is present.
-    static func runDebugIfRequested() -> Bool {
-        let args = CommandLine.arguments
-        let list = args.contains("--list-windows")
-        guard list || args.contains("--render-picker") else { return false }
-        _ = NSApplication.shared
-        var outPath = ""
-        if let i = args.firstIndex(of: "--render-picker"), i + 1 < args.count { outPath = args[i + 1] }
-        let out = outPath
-        Task {
-            let items = await loadItems()
-            if list {
-                for it in items {
-                    let p = it.picked
-                    print("\(p.windowID)\t\(p.appName)\t\(p.title ?? "-")\t\(NSStringFromRect(p.frame))")
-                }
-                exit(0)
-            }
-            var got: [CGWindowID: CGImage] = [:]
-            await withTaskGroup(of: (CGWindowID, CGImage?).self) { g in
-                for it in items.prefix(6) { if let sc = it.sc { g.addTask { (it.id, await captureThumb(sc)) } } }
-                for await (id, img) in g { got[id] = img }
-            }
-            let thumbs = got
-            await MainActor.run {
-                let model = PickerModel(); model.items = items; model.thumbs = thumbs
-                let n = min(items.count, 6)
-                let h = panelHeight(items: n)
-                let r = ImageRenderer(content: PickerView(model: model, solidBackdrop: true, maxItems: 6).frame(width: gridWidth, height: h))
-                r.scale = 2
-                guard let cg = r.cgImage, let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]),
-                      (try? png.write(to: URL(fileURLWithPath: out))) != nil else {
-                    FileHandle.standardError.write(Data("render failed\n".utf8)); exit(1)
-                }
-                print("wrote \(out)")
-                exit(0)
-            }
-        }
-        RunLoop.main.run()
-        return true
     }
 }

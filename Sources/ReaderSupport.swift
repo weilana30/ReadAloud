@@ -29,7 +29,10 @@ extension Reader {
 
     /// AX first; if it yields fewer than ~40 words, OCR the window.
     private static var fakeIndex = 0
+    /// Why the last fetchChunk returned nil (a user-facing message); only meaningful right after a nil result.
+    static var fetchIssue = "Nothing to read here"
     static func fetchChunk(_ t: ReadTarget) async -> Chunk? {
+        fetchIssue = "Nothing to read here"
         // Test hook: READALOUD_FAKE_PAGES=<dir> serves 1.txt, 2.txt, ... (one per fetch) when real page-turn keys cannot be posted.
         if let dir = ProcessInfo.processInfo.environment["READALOUD_FAKE_PAGES"] {
             fakeIndex += 1
@@ -41,9 +44,11 @@ extension Reader {
         if ax.reduce(0, { $0 + $1.text.split(whereSeparator: \.isWhitespace).count }) >= 40 {
             return Chunk(paras: ax.map(\.text), frames: ax.map { $0.frame }, source: "ax")
         }
-        guard CGPreflightScreenCaptureAccess() else { return nil }
+        guard CGPreflightScreenCaptureAccess() else { fetchIssue = "Can't read this window — grant Screen Recording"; return nil }
         do {
-            let ps = try await OCRTextSource.readWindow(windowID: t.windowID)
+            let img = try await OCRTextSource.capture(windowID: t.windowID)
+            if OCRTextSource.isBlank(img) { fetchIssue = "Capture is blank — this app may block screen capture"; return nil }
+            let ps = OCRTextSource.clean(try OCRTextSource.recognize(img))
             guard !ps.isEmpty else { return nil }
             let f = t.frame
             return Chunk(paras: ps.map(\.text), frames: ps.map { p in
@@ -101,6 +106,18 @@ extension Reader {
     // MARK: Page turning
 
     static func pageKey(_ t: ReadTarget) -> CGKeyCode { kindleIDs.contains(t.bundleID ?? "") ? 124 : 121 }
+
+    private static var askedPostEvent = false
+    /// Page turns need post-event access. Prompts once (AX trust + post-event) and returns false when missing.
+    static func ensurePostEvent() -> Bool {
+        if CGPreflightPostEventAccess() { return true }
+        if !askedPostEvent {
+            askedPostEvent = true
+            _ = CGRequestPostEventAccess()
+            _ = AXTextSource.isTrusted(prompt: true)
+        }
+        return false
+    }
 
     static func postKey(_ key: CGKeyCode, pid: pid_t) {
         let src = CGEventSource(stateID: .combinedSessionState)
