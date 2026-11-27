@@ -28,17 +28,28 @@ extension Reader {
     }
 
     /// AX first; if it yields fewer than ~40 words, OCR the window.
-    private static var fakeIndex = 0
+    static var fakeIndex = 0
     /// Why the last fetchChunk returned nil (a user-facing message); only meaningful right after a nil result.
     static var fetchIssue = "Nothing to read here"
-    static func fetchChunk(_ t: ReadTarget) async -> Chunk? {
+    /// `early` (OCR only) receives the first complete sentences of the page as soon as a fast top-band pass has read them.
+    static func fetchChunk(_ t: ReadTarget, early: (([String]) -> Void)? = nil) async -> Chunk? {
         fetchIssue = "Nothing to read here"
         // Test hook: READALOUD_FAKE_PAGES=<dir> serves 1.txt, 2.txt, ... (one per fetch) when real page-turn keys cannot be posted.
+        // READALOUD_FAKE_DELAY_MS simulates OCR time per fetch; READALOUD_FAKE_SOURCE=ocr reports the pages as OCR'd (with a top-band early result).
         if let dir = ProcessInfo.processInfo.environment["READALOUD_FAKE_PAGES"] {
+            let env = ProcessInfo.processInfo.environment
             fakeIndex += 1
             let txt = (try? String(contentsOfFile: "\(dir)/\(min(fakeIndex, 99)).txt")) ?? (try? String(contentsOfFile: "\(dir)/last.txt")) ?? ""
             let paras = txt.components(separatedBy: "\n\n").filter { !$0.isEmpty }
-            return paras.isEmpty ? nil : Chunk(paras: paras, frames: paras.map { _ in nil }, source: "ax")
+            let ms = Double(env["READALOUD_FAKE_DELAY_MS"] ?? "") ?? 0, ocr = env["READALOUD_FAKE_SOURCE"] == "ocr"
+            if ms > 0 {
+                if ocr, let early, let p = paras.first {
+                    try? await Task.sleep(nanoseconds: UInt64(ms * 0.3 * 1e6)); early(Array(Speaker.split(p).prefix(2)))
+                    try? await Task.sleep(nanoseconds: UInt64(ms * 0.7 * 1e6))
+                } else { try? await Task.sleep(nanoseconds: UInt64(ms * 1e6)) }
+            }
+            TL.mark("capture")
+            return paras.isEmpty ? nil : Chunk(paras: paras, frames: paras.map { _ in nil }, source: ocr ? "ocr" : "ax")
         }
         let ax = ProcessInfo.processInfo.environment["READALOUD_FORCE_OCR"] != nil ? [] : AXTextSource.visibleText(pid: t.pid, windowTitle: t.title, windowFrame: t.frame)   // env: test hook
         if ax.reduce(0, { $0 + $1.text.split(whereSeparator: \.isWhitespace).count }) >= 40 {
@@ -46,10 +57,27 @@ extension Reader {
         }
         guard CGPreflightScreenCaptureAccess() else { fetchIssue = "Can't read this window — grant Screen Recording"; return nil }
         do {
-            let img = try await OCRTextSource.capture(windowID: t.windowID)
+            let img = Fast.on ? try await OCRTextSource.captureFast(windowID: t.windowID) : try await OCRTextSource.capture(windowID: t.windowID)
+            TL.mark("capture")
             if OCRTextSource.isBlank(img) { fetchIssue = "Capture is blank — this app may block screen capture"; return nil }
-            let ps = OCRTextSource.clean(try OCRTextSource.recognize(img))
+            // Fast pass over the top band of the page runs in parallel with the full-page OCR; the caller starts synthesizing from it.
+            let top = TopBox()
+            if let early {
+                Task.detached {
+                    guard let lines = try? OCRTextSource.recognizeTop(img) else { return }
+                    let s = OCRTextSource.earlySentences(lines)
+                    top.set(s); TL.mark("top")
+                    if !s.isEmpty { early(s) }
+                }
+            }
+            // With a top-band pass running, the full page goes to a low-priority thread: Kokoro's first piece is the critical path.
+            let lines = early != nil && Fast.on ? try await Task.detached(priority: .utility) { try OCRTextSource.recognize(img) }.value : try OCRTextSource.recognize(img)
+            let ps = OCRTextSource.clean(lines)
             guard !ps.isEmpty else { return nil }
+            if early != nil, let first = top.get().first {
+                let ok = Reader.norm(ps.map(\.text).joined()).hasPrefix(Reader.norm(first))
+                TL.note("topband=\(ok ? "match" : "MISMATCH")")
+            }
             let f = t.frame
             return Chunk(paras: ps.map(\.text), frames: ps.map { p in
                 CGRect(x: f.minX + p.boundingBox.minX * f.width, y: f.minY + p.boundingBox.minY * f.height,
@@ -61,6 +89,13 @@ extension Reader {
                                                         width: w.box.width * f.width, height: w.box.height * f.height))
             }, win: t.frame)
         } catch { appLog("ocr failed: \(error.localizedDescription)"); return nil }
+    }
+
+    /// Thread-safe holder for the top-band result (written by the parallel pass, read when the full OCR finishes).
+    final class TopBox {
+        private let l = NSLock(); private var v: [String] = []
+        func set(_ s: [String]) { l.lock(); v = s; l.unlock() }
+        func get() -> [String] { l.lock(); defer { l.unlock() }; return v }
     }
 
     static func axSelection(pid: pid_t) -> String? {
@@ -78,6 +113,7 @@ extension Reader {
 
     /// 32x32 grayscale thumbnail of the window.
     static func thumb(_ windowID: CGWindowID) async -> [UInt8]? {
+        if Fast.on, let fast = await OCRTextSource.thumbFast(windowID: windowID) { return fast }
         guard let img = try? await OCRTextSource.capture(windowID: windowID) else { return nil }
         var px = [UInt8](repeating: 0, count: 1024)
         let ok = px.withUnsafeMutableBytes { buf -> Bool in
@@ -95,6 +131,11 @@ extension Reader {
             return Fingerprint(pixels: nil, text: c.map { "\($0.text.prefix(200))|\(Int($0.frame.minX)),\(Int($0.frame.minY))" } ?? "")
         }
         return Fingerprint(pixels: await thumb(t.windowID), text: nil)
+    }
+
+    /// Fingerprint of an already fetched AX chunk (same format as fingerprint(), without walking the tree again).
+    static func axFingerprint(_ c: Chunk) -> Fingerprint {
+        Fingerprint(pixels: nil, text: c.paras.first.map { "\($0.prefix(200))|\(Int(c.frames.first??.minX ?? 0)),\(Int(c.frames.first??.minY ?? 0))" } ?? "")
     }
 
     static func diff(_ a: [UInt8], _ b: [UInt8]) -> Double {
@@ -130,19 +171,27 @@ extension Reader {
         CGEvent(keyboardEventSource: src, virtualKey: key, keyDown: false)?.postToPid(pid)
     }
 
+    /// Polls a tiny fingerprint every ~50 ms until the image changed and then held still for one more poll (page animation done).
     private static func waitForChange(_ t: ReadTarget, from before: [UInt8]?, timeout: Double) async -> Bool {
         let end = Date().addingTimeInterval(timeout)
+        var changed: [UInt8]?
         while Date() < end {
-            try? await Task.sleep(nanoseconds: 150_000_000)
-            if let now = await thumb(t.windowID), let before, diff(before, now) > 3 { return true }
+            try? await Task.sleep(nanoseconds: Fast.on ? 50_000_000 : 150_000_000)
+            guard let now = await thumb(t.windowID), let before else { continue }
+            if let prev = changed {
+                if !Fast.on || diff(prev, now) < 1.5 { TL.mark("changed"); return true }
+                changed = now
+            } else if diff(before, now) > 3 { changed = now }
         }
-        return false
+        return changed != nil
     }
 
     /// Turns the page of an OCR'd window and waits for the image to change; returns which path worked.
-    static func turnOCRPage(_ t: ReadTarget) async -> String {
-        let before = await thumb(t.windowID), key = pageKey(t)
-        postKey(key, pid: t.pid)
+    static func turnOCRPage(_ t: ReadTarget, before known: [UInt8]? = nil) async -> String {
+        var before = known
+        if before == nil { before = await thumb(t.windowID) }
+        let key = pageKey(t)
+        postKey(key, pid: t.pid); TL.mark("key")
         if await waitForChange(t, from: before, timeout: 2.5) { appLog("page turn: background key worked"); return "bg-key" }
         let prev = NSWorkspace.shared.frontmostApplication
         let app = NSRunningApplication(processIdentifier: t.pid)

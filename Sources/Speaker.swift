@@ -6,12 +6,12 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     static let voiceKey = "voiceIdentifier"
     static let speedKey = "speed"
 
-    @Published private(set) var isSpeaking = false
-    @Published private(set) var isPaused = false
-    @Published private(set) var currentIndex = 0
+    @Published var isSpeaking = false
+    @Published var isPaused = false
+    @Published var currentIndex = 0
     @Published private(set) var sentenceCount = 0
-    @Published private(set) var currentSentence = ""
-    @Published private(set) var currentWordRange: NSRange?   // within currentSentence
+    @Published var currentSentence = ""
+    @Published var currentWordRange: NSRange?   // within currentSentence
 
     @Published var voiceID: String { didSet { UserDefaults.standard.set(voiceID, forKey: Self.voiceKey); scheduleRestart() } }
     @Published var speed: Double {
@@ -30,8 +30,8 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     static let autoUpgradedKokoroKey = "autoUpgradedKokoro"
     #if KOKORO
     /// True while the Kokoro backend (not AVSpeechSynthesizer) owns playback.
-    private var kokoroActive = false
-    private lazy var kokoro: KokoroPlayer = {
+    var kokoroActive = false
+    lazy var kokoro: KokoroPlayer = {
         let k = KokoroPlayer()
         k.count = { [unowned self] in self.sentences.count }
         k.text = { [unowned self] in self.sentences[$0] }
@@ -52,9 +52,9 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     #endif
 
     private let synth = AVSpeechSynthesizer()
-    private var sentences: [String] = []
-    private var paragraphs: [Int] = []          // paragraph index per sentence
-    private var endedAtEnd = false              // queue ran dry; append() resumes playback
+    var sentences: [String] = []
+    var paragraphs: [Int] = []          // paragraph index per sentence
+    var endedAtEnd = false              // queue ran dry; append() resumes playback
     private var pendingStop: (() -> Void)?
     /// Bumped on every load; lets Reader notice that someone else replaced the queue.
     private(set) var loadGeneration = 0
@@ -66,7 +66,7 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     var onWordAt: ((Int, NSRange) -> Void)?
     /// Called (main thread) when "next paragraph" is requested while already in the last loaded paragraph.
     var onNeedNext: (() -> Void)?
-    private var paraStart: (para: Int, at: Date) = (-1, .distantPast)
+    var paraStart: (para: Int, at: Date) = (-1, .distantPast)
     private var lastBackTap = Date.distantPast
     /// Called (main thread) when the queue has played to its end (no more sentences to speak).
     var onQueueEnd: (() -> Void)?
@@ -76,8 +76,8 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     private var segOffsets: [Int] = []
     private static let maxUtteranceChars = 600
     private var restartWork: DispatchWorkItem?
-    private let logger = Logger(subsystem: "com.andrewweiland.readaloud", category: "speaker")
-    private let logURL = FileManager.default.homeDirectoryForCurrentUser
+    let logger = Logger(subsystem: "com.andrewweiland.readaloud", category: "speaker")
+    let logURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Logs/ReadAloud.log")
 
     /// Transient message shown instead of "Idle" (e.g. "Nothing to read here"); cleared by load(text:).
@@ -167,6 +167,9 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
     func load(items: [SpeakItem]) {
         stopCurrent()
+        #if KOKORO
+        KokoroCache.shared.reset()
+        #endif
         pendingStop = nil
         loadGeneration += 1
         endedAtEnd = false
@@ -239,7 +242,7 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in self?.firePendingStop() }
     }
 
-    private func firePendingStop() {
+    func firePendingStop() {
         guard let cb = pendingStop else { return }
         pendingStop = nil
         stopCurrent(); finish(); cb()
@@ -355,7 +358,7 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: w)
     }
 
-    private func finish() {
+    func finish() {
         isSpeaking = false
         isPaused = false
         currentWordRange = nil
@@ -364,33 +367,6 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         kokoroActive = false
         #endif
     }
-
-    #if KOKORO
-    /// Kokoro path of speak(at:): same state changes, but the sentence-start event fires when its audio actually begins.
-    private func speakKokoro(at index: Int, sid: Int) {
-        if index == 0 || paragraphs[index - 1] != paragraphs[index] { paraStart = (paragraphs[index], Date()) }
-        else if paragraphs[index] != paraStart.para { paraStart = (paragraphs[index], .distantPast) }
-        kokoroActive = true
-        currentIndex = index
-        endedAtEnd = false
-        currentSentence = sentences[index]
-        currentWordRange = nil
-        isSpeaking = true
-        isPaused = false
-        log("kokoro: start at sentence \(index + 1)/\(sentences.count) sid=\(sid)")
-        kokoro.start(at: index, sid: sid, rate: speed)
-    }
-
-    private func kokoroSentence(_ idx: Int) {
-        guard kokoroActive, idx < sentences.count else { return }
-        currentIndex = idx
-        currentSentence = sentences[idx]
-        currentWordRange = nil
-        if paragraphs[idx] != paraStart.para { paraStart = (paragraphs[idx], Date()) }
-        log("sentence \(idx + 1)/\(sentences.count): \(sentences[idx].prefix(60))")
-        onSentenceStart?(idx, sentences[idx])
-    }
-    #endif
 
     // MARK: AVSpeechSynthesizerDelegate
 
@@ -423,19 +399,6 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
             guard utterance === self.currentUtterance else { return }
             let next = self.segEnd
             if next < self.sentences.count { self.speak(at: next) } else { self.finish(); self.endedAtEnd = true; self.onQueueEnd?() }
-        }
-    }
-
-    // MARK: Logging
-
-    private func log(_ message: String) {
-        logger.info("\(message, privacy: .public)")
-        let line = "\(ISO8601DateFormatter().string(from: Date())) \(message)\n"
-        guard let data = line.data(using: .utf8) else { return }
-        if let h = try? FileHandle(forWritingTo: logURL) {
-            h.seekToEndOfFile(); h.write(data); try? h.close()
-        } else {
-            try? data.write(to: logURL)
         }
     }
 }

@@ -18,8 +18,8 @@ final class KokoroPlayer {
     private struct Entry {
         let idx: Int
         let start: Int            // sample position on the player clock
-        let len: Int              // speech samples (word estimates are normalised to this)
-        let total: Int            // len + paragraph-end silence
+        var len: Int              // speech samples (word estimates are normalised to this); provisional while a split sentence's tail is pending
+        var total: Int            // len + paragraph-end silence
         let words: [(range: NSRange, from: Double)]   // start fraction of each word within `len`
     }
 
@@ -39,6 +39,8 @@ final class KokoroPlayer {
     private var firstIdx = 0
     private var timelineEnd = 0
     private var asked = false
+    private var deferred: [String] = []       // look-ahead sentences waiting for the synth queue to go idle
+    private var idlePause: DispatchWorkItem?
 
     var isRunning: Bool { running }
 
@@ -63,7 +65,9 @@ final class KokoroPlayer {
             wired = true
         }
         pitch.rate = self.rate
-        do { if !audio.isRunning { try audio.start() } } catch { appLog("kokoro: audio engine failed: \(error)"); }
+        idlePause?.cancel(); idlePause = nil
+        let ta = Date()
+        do { if !audio.isRunning { try audio.start(); appLog(String(format: "kokoro: audio engine started in %.0f ms", Date().timeIntervalSince(ta) * 1000)) } } catch { appLog("kokoro: audio engine failed: \(error)"); }
         node.play()
         running = true; paused = false
         firstIdx = index; nextSynth = index; asked = false
@@ -79,7 +83,10 @@ final class KokoroPlayer {
         running = false; paused = false
         KokoroEngine.shared.cancelAll()
         node.stop()
-        if audio.isRunning { audio.pause() }
+        // Keep the audio hardware running for a few seconds: restarting it costs time at the next page turn.
+        idlePause?.cancel()
+        let w = DispatchWorkItem { [weak self] in if let self, !self.running, self.audio.isRunning { self.audio.pause() } }
+        idlePause = w; DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: w)
         entries = []; reported = 0; lastWord = -1; inFlight = nil; timelineEnd = 0
         onPreparing(false)
     }
@@ -93,43 +100,148 @@ final class KokoroPlayer {
 
     // MARK: Synthesis pump (at most ~2 paragraphs buffered ahead)
 
+    /// Seconds of speech still buffered ahead of the playhead (at the playback rate).
+    private func buffered() -> Double {
+        entries.isEmpty ? 0 : Double(max(0, timelineEnd - currentPos())) / Self.sr / Double(rate)
+    }
+
     private func pump() {
+        pumpDeferred()
         guard running, inFlight == nil, nextSynth < count() else { return }
         let playing = reported > 0 ? entries[reported - 1].idx : firstIdx
         guard paragraph(nextSynth) <= paragraph(playing) + 1 else { return }
-        let idx = nextSynth, g = gen, engine = KokoroEngine.shared
+        let idx = nextSynth, g = gen, engine = KokoroEngine.shared, cache = KokoroCache.shared, sid = self.sid
         inFlight = idx
         if engine.needsLoad && !asked { asked = true; onPreparing(true) }
         let t = Speaker.speakable(text(idx))
-        let speakable = t.contains { $0.isLetter || $0.isNumber }
-        let finish: ([Float]?) -> Void = { [weak self] samples in
+        let done: ([Float]?) -> Void = { [weak self] _ in
             guard let self, g == self.gen, self.inFlight == idx else { return }
             self.inFlight = nil; self.nextSynth = idx + 1
-            self.schedule(idx, samples ?? [])
             self.pump()
         }
-        if speakable { engine.synthesize(text: t, sid: sid, completion: finish) } else { DispatchQueue.main.async { finish([]) } }
+        guard t.contains(where: { $0.isLetter || $0.isNumber }) else {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, g == self.gen, self.inFlight == idx else { return }
+                self.schedule(idx, []); done(nil)
+            }
+            return
+        }
+        // Split the sentence into short growing pieces when the buffered audio would not last until the whole sentence is synthesized (~0.035 s/char: start, jump, page turn, catching up) or the lead is already synthesized.
+        if Fast.on, !cache.has(t, sid: sid), let ps = Speaker.leadChunks(t), buffered() < Double(t.count) * 0.035 + 0.3 || cache.has(ps[0], sid: sid) {
+            var res = [[Float]?](repeating: nil, count: ps.count), ready = Set<Int>(), next = 0
+            let leadFrac = max(0.1, min(0.7, Double(ps[0].count) / Double(max(1, t.count))))
+            func progress() {
+                guard g == self.gen, self.inFlight == idx else { return }
+                while next < ps.count, ready.contains(next) {
+                    let k = next; next += 1
+                    if k == 0 { self.scheduleLead(idx, res[0] ?? [], leadFrac: leadFrac) }
+                    else { self.scheduleTail(idx, res[k] ?? [], final: k == ps.count - 1) }
+                }
+                if next == ps.count { done(nil) }
+            }
+            appLog("kokoro: split #\(idx + 1) into \(ps.count) pieces: \"\(ps[0])\" | " + ps.dropFirst().map { "\($0.split(separator: " ").count)w" }.joined(separator: " "))
+            for (k, piece) in ps.enumerated() {
+                cache.get(piece, sid: sid, urgent: true, speculative: false) { res[k] = $0; ready.insert(k); progress() }
+            }
+        } else {
+            cache.get(t, sid: sid, urgent: true, speculative: false) { [weak self] samples in
+                guard let self, g == self.gen, self.inFlight == idx else { return }
+                self.schedule(idx, samples ?? []); done(nil)
+            }
+        }
     }
 
-    private func schedule(_ idx: Int, _ samples: [Float]) {
+    /// Pre-synthesizes the first sentences of an upcoming page into the cache (lead + remainder of each, as pump would split them).
+    /// Non-urgent requests wait until the current queue is fully synthesized and a few seconds of audio are buffered.
+    func speculate(_ sentences: [String], sid: Int, urgent: Bool) {
+        guard Fast.on else { return }
+        if !running { self.sid = sid }
+        if urgent || !running { submit(sentences, urgent: urgent) } else { deferred += sentences }
+    }
+
+    private func submit(_ sentences: [String], urgent: Bool) {
+        let cache = KokoroCache.shared, sid = self.sid
+        for s in sentences {
+            let t = Speaker.speakable(s)
+            guard t.contains(where: { $0.isLetter || $0.isNumber }) else { continue }
+            if let ps = Speaker.leadChunks(t) {
+                for piece in ps { cache.get(piece, sid: sid, urgent: urgent, speculative: true, completion: nil) }
+            } else { cache.get(t, sid: sid, urgent: urgent, speculative: true, completion: nil) }
+        }
+    }
+
+    private func pumpDeferred() {
+        guard !deferred.isEmpty, running, inFlight == nil, nextSynth >= count(), buffered() >= 2 else { return }
+        let d = deferred; deferred = []
+        submit(d, urgent: false)
+    }
+
+    func cancelSpeculation() { deferred = []; KokoroCache.shared.reset() }
+
+    /// A page turn is starting: no look-ahead work may sit in front of the new page's first sentence.
+    func prepareForTurn() {
+        let l = KokoroEngine.shared.load
+        appLog(String(format: "kokoro: synth queue at turn: running=%d pending=%d inFlight=%@ buffered=%.1fs", l.running, l.pending, inFlight.map { "#\($0 + 1)" } ?? "none", buffered()))
+        deferred = []     // anything not yet started is for a page we are leaving
+        KokoroEngine.shared.touch()
+    }
+
+    private func paraGap(_ idx: Int) -> Int {
         let sr = Self.sr
-        let len = samples.isEmpty ? Int(0.25 * sr) : samples.count
-        let paraEnd = idx + 1 >= count() || paragraph(idx + 1) != paragraph(idx)
-        let total = len + (paraEnd ? Int(0.3 * sr) : 0)
-        guard let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(total)) else { return }
+        if idx + 1 >= count() { return Int((Fast.on ? 0.1 : 0.3) * sr) }                       // last queued sentence (usually a page end)
+        return paragraph(idx + 1) != paragraph(idx) ? Int(0.3 * sr) : 0
+    }
+
+    private func makeBuffer(_ samples: [Float], pad: Int) -> AVAudioPCMBuffer? {
+        let total = samples.count + pad
+        guard total > 0, let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(total)) else { return nil }
         buf.frameLength = AVAudioFrameCount(total)
         let p = buf.floatChannelData![0]
         p.update(repeating: 0, count: total)
         samples.withUnsafeBufferPointer { if let b = $0.baseAddress { p.update(from: b, count: samples.count) } }
-        let cur = currentPos()
-        let start = max(timelineEnd, cur)
+        return buf
+    }
+
+    /// Wall-clock time at which the playhead reaches sample position `pos` of the player clock.
+    private func wall(_ pos: Int) -> Date { Date().addingTimeInterval(Double(pos - currentPos()) / Self.sr / Double(rate)) }
+
+    private func place(_ buf: AVAudioPCMBuffer, speechLen: Int, pad: Int, idx: Int, label: String) -> Int {
+        let cur = currentPos(), start = max(timelineEnd, cur)
         if !entries.isEmpty {
-            let gap = Double(max(0, start - timelineEnd)) / sr / Double(rate)
-            appLog(String(format: "kokoro: gap before #%d = %.2fs", idx + 1, gap))
+            appLog(String(format: "kokoro: gap before #%d%@ = %.2fs", idx + 1, label, Double(max(0, start - timelineEnd)) / Self.sr / Double(rate)))
         }
-        entries.append(Entry(idx: idx, start: start, len: len, total: total, words: Self.wordTimes(text(idx))))
-        timelineEnd = start + total
+        if let last = entries.last, last.idx != idx { TL.speechEnds(at: wall(last.start + last.len)) }
+        timelineEnd = start + speechLen + pad
         node.scheduleBuffer(buf, completionHandler: nil)
+        return start
+    }
+
+    private func schedule(_ idx: Int, _ samples: [Float]) {
+        let len = samples.isEmpty ? Int(0.25 * Self.sr) : samples.count
+        let pad = paraGap(idx)
+        guard let buf = makeBuffer(samples, pad: len - samples.count + pad) else { return }
+        let start = place(buf, speechLen: len, pad: pad, idx: idx, label: "")
+        entries.append(Entry(idx: idx, start: start, len: len, total: len + pad, words: Self.wordTimes(text(idx))))
+        TL.audioReady(idx)
+    }
+
+    /// First piece of a split sentence: starts playing right away; the entry's length is estimated until the tail is scheduled.
+    private func scheduleLead(_ idx: Int, _ samples: [Float], leadFrac: Double) {
+        let len = samples.isEmpty ? Int(0.2 * Self.sr) : samples.count
+        guard let buf = makeBuffer(samples, pad: len - samples.count) else { return }
+        let start = place(buf, speechLen: len, pad: 0, idx: idx, label: " (lead)")
+        entries.append(Entry(idx: idx, start: start, len: Int(Double(len) / leadFrac), total: len, words: Self.wordTimes(text(idx))))
+        TL.audioReady(idx)
+    }
+
+    /// Further pieces: scheduled right behind the previous one (gapless unless late); the last one fixes the sentence's real length.
+    private func scheduleTail(_ idx: Int, _ samples: [Float], final: Bool) {
+        guard let k = entries.indices.last, entries[k].idx == idx else { return }
+        let len = samples.isEmpty ? Int(0.2 * Self.sr) : samples.count, pad = final ? paraGap(idx) : 0
+        guard let buf = makeBuffer(samples, pad: len - samples.count + pad) else { return }
+        let start = place(buf, speechLen: len, pad: pad, idx: idx, label: final ? " (last piece)" : " (piece)")
+        entries[k].len = final ? start + len - entries[k].start : max(entries[k].len, start + len - entries[k].start)
+        entries[k].total = entries[k].len + pad
     }
 
     // MARK: Progress
@@ -157,6 +269,7 @@ final class KokoroPlayer {
         pump()
         if reported == entries.count, inFlight == nil, nextSynth >= count(), pos >= timelineEnd, !entries.isEmpty {
             appLog(String(format: "kokoro: audio end t=%.3f", Date().timeIntervalSince1970.truncatingRemainder(dividingBy: 1000)))
+            if let last = entries.last { TL.speechEnds(at: wall(last.start + last.len)) }
             stop(); onFinished()
         }
     }
@@ -166,6 +279,7 @@ final class KokoroPlayer {
         lastWord = -1
         onPreparing(false)
         appLog(String(format: "kokoro: sentence start t=%.3f", Date().timeIntervalSince1970.truncatingRemainder(dividingBy: 1000)))
+        TL.audioStart(entries[k].idx, at: wall(entries[k].start))
         onSentence(entries[k].idx)
     }
 

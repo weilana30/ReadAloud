@@ -109,7 +109,7 @@ enum AXTextSource {
         var visited = 0
         walk(window, depth: 0, clip: wf, inWeb: false, visited: &visited, out: &raw)
 
-        var chunks = raw.filter { $0.frame.intersects(wf) && $0.frame.height > 0 }
+        var chunks = raw.filter { $0.frame.intersects(wf) && $0.frame.height > 0 && !isPageChrome($0.text) && $0.text != windowTitle }
         chunks.sort { a, b in
             if abs(a.frame.minY - b.frame.minY) > 4 { return a.frame.minY < b.frame.minY }
             return a.frame.minX < b.frame.minX
@@ -117,6 +117,27 @@ enum AXTextSource {
         // Start at the first chunk whose top is inside the visible area.
         if let i = chunks.firstIndex(where: { $0.frame.minY >= wf.minY }) { chunks = Array(chunks[i...]) }
         return mergeLines(chunks)
+    }
+
+    /// Text just below the visible area (about one screen's worth), read from the AX tree before the page is scrolled.
+    /// Only chunks that start at or beyond the window's bottom edge are returned, so nothing overlaps the visible text.
+    static func textBelowVisible(pid: pid_t, windowTitle: String?, windowFrame: CGRect?) -> [AXChunk] {
+        guard isTrusted(prompt: false) else { return [] }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.5)
+        guard let window = findWindow(app: app, title: windowTitle, frame: windowFrame), let wf = frame(of: window) else { return [] }
+        let ext = wf.height
+        let big = CGRect(x: wf.minX, y: wf.minY, width: wf.width, height: wf.height + ext)
+        var raw: [AXChunk] = [], visited = 0
+        walk(window, depth: 0, clip: big, inWeb: false, ext: ext, limit: 12000, visited: &visited, out: &raw)
+        var chunks = raw.filter { $0.frame.minY >= wf.maxY - 1 && $0.frame.height > 0 && $0.frame.intersects(big) && !isPageChrome($0.text) && $0.text != windowTitle }
+        chunks.sort { a, b in abs(a.frame.minY - b.frame.minY) > 4 ? a.frame.minY < b.frame.minY : a.frame.minX < b.frame.minX }
+        return mergeLines(chunks)
+    }
+
+    /// Preview's title-bar subtitle ("<file>.pdf Page 2 of 8") shows up in the AX tree as text; it is not page content.
+    static func isPageChrome(_ t: String) -> Bool {
+        t.count < 140 && t.range(of: #"(^|\s)Page\s+\d+\s+of\s+\d+$"#, options: .regularExpression) != nil
     }
 
     private static func findWindow(app: AXUIElement, title: String?, frame f: CGRect?) -> AXUIElement? {
@@ -130,16 +151,16 @@ enum AXTextSource {
         return wins.first
     }
 
-    private static func walk(_ el: AXUIElement, depth: Int, clip: CGRect, inWeb: Bool,
+    private static func walk(_ el: AXUIElement, depth: Int, clip: CGRect, inWeb: Bool, ext: CGFloat = 0, limit: Int = 5000,
                              visited: inout Int, out: inout [AXChunk]) {
-        guard depth < 40, visited < 5000 else { return }
+        guard depth < 40, visited < limit else { return }
         visited += 1
         let role = attr(el, kAXRoleAttribute) as? String ?? ""
         let f = frame(of: el)
         var clip = clip
         var inWeb = inWeb
         if role == "AXWebArea" { inWeb = true }
-        if role == "AXScrollArea" || role == "AXWebArea", let f { clip = clip.intersection(f) }
+        if role == "AXScrollArea" || role == "AXWebArea", let f { clip = clip.intersection(CGRect(x: f.minX, y: f.minY, width: f.width, height: f.height + ext)) }
         if let f, !f.isEmpty, !f.intersects(clip) { return }   // entirely scrolled/clipped away; skip subtree
 
         var text: String?
@@ -160,8 +181,8 @@ enum AXTextSource {
         }
         guard let kids = attr(el, kAXChildrenAttribute) as? [AXUIElement] else { return }
         for k in kids {
-            if visited >= 5000 { break }
-            walk(k, depth: depth + 1, clip: clip, inWeb: inWeb, visited: &visited, out: &out)
+            if visited >= limit { break }
+            walk(k, depth: depth + 1, clip: clip, inWeb: inWeb, ext: ext, limit: limit, visited: &visited, out: &out)
         }
     }
 

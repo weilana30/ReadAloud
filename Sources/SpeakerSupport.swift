@@ -67,6 +67,34 @@ extension Speaker {
         return String(out)
     }
 
+    /// Kokoro first-clause split. Synthesis runs at ~0.65x real time, so a long first piece delays the start and a long second piece
+    /// stalls mid-sentence. The sentence is cut into a short lead (up to the first comma/semicolon/colon/dash if that is 4-6 words in,
+    /// else 4 words) followed by pieces growing ~1.5x each (cut at clause punctuation when close), so every piece is ready before the
+    /// previous one has finished playing. nil for sentences under 10 words.
+    static func leadChunks(_ t: String) -> [String]? {
+        let words = t.split(whereSeparator: \.isWhitespace)
+        guard words.count >= 10 else { return nil }
+        func clause(_ w: Substring) -> Bool { if let c = w.last, ",;:\u{2014}\u{2013}".contains(c) { return true }; return w == "-" }
+        func chars(_ a: Int, _ b: Int) -> Int { words[a..<b].reduce(0) { $0 + $1.count + 1 } }
+        var cut = 4
+        for j in 3..<6 where clause(words[j]) { cut = j + 1; break }
+        var out: [String] = [], i = 0, target = Double(chars(0, cut))
+        while i < words.count {
+            if i > 0 {
+                target *= 1.5
+                var j = i
+                while j < words.count, Double(chars(i, j)) < target { j += 1 }
+                // prefer ending on clause punctuation when within +-25% of the target length
+                if let k = (i..<j).last(where: { clause(words[$0]) && Double(chars(i, $0 + 1)) >= target * 0.75 }) { j = k + 1 }
+                cut = j
+            }
+            if words.count - cut < 3 { cut = words.count }
+            out.append(String(t[words[i].startIndex..<words[cut - 1].endIndex]))
+            i = cut
+        }
+        return out.count > 1 ? out : nil
+    }
+
     /// 1.0x = Default rate; above 1 scales linearly toward Max (reached at 2.5x), below 1 linearly toward the midpoint of Min and Default at 0.5x (Min itself is unusably slow).
     static func rate(forSpeed m: Double) -> Float {
         let d = Double(AVSpeechUtteranceDefaultSpeechRate), mx = Double(AVSpeechUtteranceMaximumSpeechRate)

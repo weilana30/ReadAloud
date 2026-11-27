@@ -58,9 +58,10 @@ final class Reader: ObservableObject {
     var fetching = false, ended = false, ticking = false
     var advanceOnAppend = false
     private var turnAt = Date()
-    private var lastSource = "ax"
+    var lastSource = "ax"
     private var expectUntil = Date.distantPast
-    private var lastFP: Fingerprint?
+    var lastFP: Fingerprint?
+    var lookahead: (chunk: Int, norms: [String])?   // AX text read from below the visible area before scrolling
     var speakerGen = -1
     private var lastSel: String?
     private var timer: Timer?
@@ -141,6 +142,7 @@ final class Reader: ObservableObject {
         cancel()
         let g = gen
         target = t0
+        speaker?.warmUp()
         speaker?.statusMessage = "Reading \(t0.appName)…"
         Task.detached {
             guard let t = Reader.currentWindow(t0), let c = await Reader.fetchChunk(t) else {
@@ -178,6 +180,7 @@ final class Reader: ObservableObject {
         speaker.play(); ControlBarController.shared.show()
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
+        scheduleLookahead()
     }
 
     func register(_ items: [QItem], _ c: Chunk) {
@@ -286,30 +289,52 @@ final class Reader: ObservableObject {
     private func prefetch() {
         guard let t0 = target else { return }
         fetching = true; turnAt = Date()
+        TL.begin("turn"); speaker?.prepareForTurn()
         Highlight.shared.clear()
-        let g = gen, ocr = lastSource == "ocr"
+        let g = gen, ocr = lastSource == "ocr", before = lastFP?.pixels, oldText = lastFP?.text
+        let fake = ProcessInfo.processInfo.environment["READALOUD_FAKE_PAGES"] != nil
         expectUntil = Date().addingTimeInterval(10)
+        let early: (([String]) -> Void)? = ocr && Fast.on ? { [weak self] s in DispatchQueue.main.async { if let self, g == self.gen { self.speaker?.speculate(s, urgent: true) } } } : nil
         Task.detached {
             guard let t = Reader.currentWindow(t0) else { DispatchQueue.main.async { self.windowGone() }; return }
             let path: String
-            if ProcessInfo.processInfo.environment["READALOUD_FAKE_PAGES"] == nil && !Reader.ensurePostEvent() {
+            if !fake && !Reader.ensurePostEvent() {
                 DispatchQueue.main.async { if g == self.gen { self.speaker?.notice = "Turning pages needs Accessibility permission"; PermissionsModel.shared.refresh() } }
             }
-            if ProcessInfo.processInfo.environment["READALOUD_FAKE_PAGES"] != nil { path = "fake" }
-            else if ocr { path = await Reader.turnOCRPage(t) } else { Reader.postKey(Reader.pageKey(t), pid: t.pid); try? await Task.sleep(nanoseconds: 200_000_000); path = "ax-key" }
-            let c = await Reader.fetchChunk(t)
-            let fp = await Reader.fingerprint(t, source: c?.source ?? "ocr")
+            if fake { path = "fake"; TL.mark("key"); TL.mark("changed") }
+            else if ocr { path = await Reader.turnOCRPage(t, before: before) }
+            else { Reader.postKey(Reader.pageKey(t), pid: t.pid); TL.mark("key"); try? await Task.sleep(nanoseconds: Fast.on ? 120_000_000 : 200_000_000); TL.mark("changed"); path = "ax-key" }
+            var c = await Reader.fetchChunk(t, early: early)
+            // AX: the scroll may not have landed yet (same first text as before the key); look again a few times.
+            var tries = 0
+            while Fast.on, !fake, path == "ax-key", let c0 = c, c0.source == "ax", Reader.axFingerprint(c0).text == oldText, tries < 4 {
+                tries += 1; try? await Task.sleep(nanoseconds: 150_000_000); c = await Reader.fetchChunk(t)
+            }
+            TL.mark("text")
+            let final = c
+            var axFP = (final?.source == "ax") ? final.map { Reader.axFingerprint($0) } : nil
+            var oldFP: Fingerprint?
+            if !Fast.on { oldFP = await Reader.fingerprint(t, source: final?.source ?? "ocr"); axFP = oldFP.flatMap { $0.pixels == nil ? $0 : nil } }   // baseline: fingerprint before queuing
+            let axFPf = axFP, oldFPf = oldFP
             DispatchQueue.main.async {
                 guard g == self.gen else { return }
-                self.fetching = false; self.expectUntil = Date().addingTimeInterval(2); self.lastFP = fp
-                self.append(c, path: path)
+                self.fetching = false; self.expectUntil = Date().addingTimeInterval(2)
+                if let axFP = axFPf { self.lastFP = axFP }
+                self.append(final, path: path)
+                if let oldFP = oldFPf, oldFP.pixels != nil { self.lastFP = oldFP }
+                if axFPf == nil, oldFPf == nil {   // thumbnail fingerprint is taken after the page is queued, off the critical path
+                    Task.detached {
+                        let fp = await Reader.fingerprint(t, source: "ocr")
+                        DispatchQueue.main.async { if g == self.gen { self.lastFP = fp } }
+                    }
+                }
             }
         }
     }
 
     private func append(_ c: Chunk?, path: String) {
         guard let speaker else { return }
-        guard let c else { finishDocument("fetch failed"); return }
+        guard let c else { finishDocument("fetch failed: \(Reader.fetchIssue)"); return }
         chunkNo += 1; lastSource = c.source
         if pageNo != nil { pageNo = chunkNo }
         let r = ingest(c, first: false)
@@ -318,9 +343,12 @@ final class Reader: ObservableObject {
         register(r.items, c)
         let old = speaker.sentenceCount, adv = advanceOnAppend
         advanceOnAppend = false
+        TL.expect(old)
+        verifyLookahead(r.items)
         speaker.append(items: r.items.map { SpeakItem(text: $0.text, paragraph: $0.para) })
         if adv && speaker.isSpeaking && speaker.currentIndex < old { speaker.jump(to: old) }   // skip pressed while the page was already loading
         appLog("chunk \(chunkNo) src=\(c.source) path=\(path): +\(r.items.count) sentences, deduped \(r.dropped), \(Int(Date().timeIntervalSince(turnAt) * 1000)) ms after turn request")
+        scheduleLookahead()
     }
 
     private func finishDocument(_ why: String) {

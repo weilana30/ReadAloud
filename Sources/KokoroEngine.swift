@@ -33,27 +33,53 @@ final class KokoroEngine {
 
     private func currentToken() -> Int { lock.lock(); defer { lock.unlock() }; return token }
 
-    /// Drops every queued job and aborts the one being generated; their completions never run.
+    private var specToken = 0
+    private var jobs: [Job] = []
+    private struct Job {
+        let text: String; let sid: Int; let urgent: Bool; let speculative: Bool; let token: Int; let spec: Int
+        let completion: ([Float]?) -> Void
+    }
+
+    /// Drops every queued job and aborts the one being generated; their completions never run. Speculative jobs survive (see cancelSpeculative).
     func cancelAll() { lock.lock(); token += 1; lock.unlock() }
+
+    /// Drops speculative (pre-synthesis) jobs only.
+    func cancelSpeculative() { lock.lock(); specToken += 1; lock.unlock() }
+
+    /// Snapshot for logging: jobs waiting plus the one running.
+    var load: (pending: Int, running: Int) { lock.lock(); defer { lock.unlock() }; return (jobs.count, inFlight - jobs.count) }
+
+    private func alive(_ j: Job) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return j.speculative ? j.spec == specToken : j.token == token
+    }
 
     /// Called while audio is playing so the idle clock does not run during reading.
     func touch() { lock.lock(); lastUse = Date(); lock.unlock(); startIdleTimer() }
 
-    /// Starts loading the model in the background (no-op if loaded).
-    func preload() { queue.async { _ = self.ensureLoaded() } }
+    /// Starts loading the model in the background (no-op if loaded) and resets the idle clock.
+    func preload() { touch(); queue.async { _ = self.ensureLoaded() } }
 
-    /// Synthesizes one sentence at speed 1.0 (playback speed is applied by the player). `completion` runs on the main thread
+    /// Synthesizes one piece of text at speed 1.0 (playback speed is applied by the player). `completion` runs on the main thread
     /// with 24 kHz mono samples, or not at all when cancelled or failed (failure logs and calls with nil).
-    func synthesize(text: String, sid: Int, completion: @escaping ([Float]?) -> Void) {
-        let my = currentToken()
-        lock.lock(); inFlight += 1; lastUse = Date(); lock.unlock()
+    /// Urgent jobs run before non-urgent ones (FIFO within each class); speculative jobs are only cancelled by cancelSpeculative().
+    func synthesize(text: String, sid: Int, urgent: Bool = true, speculative: Bool = false, completion: @escaping ([Float]?) -> Void) {
+        lock.lock(); inFlight += 1; lastUse = Date()
+        jobs.append(Job(text: text, sid: sid, urgent: urgent, speculative: speculative, token: token, spec: specToken, completion: completion))
+        lock.unlock()
         startIdleTimer()
-        queue.async {
-            var out: [Float]?
-            if self.currentToken() == my { out = self.generate(text: text, sid: sid, token: my) }
-            self.lock.lock(); self.inFlight -= 1; self.lastUse = Date(); self.lock.unlock()
-            DispatchQueue.main.async { if self.currentToken() == my { completion(out) } }
-        }
+        queue.async { self.runNext() }
+    }
+
+    private func runNext() {
+        lock.lock()
+        guard !jobs.isEmpty else { lock.unlock(); return }
+        let job = jobs.remove(at: jobs.firstIndex { $0.urgent } ?? 0)
+        lock.unlock()
+        var out: [Float]?
+        if alive(job) { out = generate(text: job.text, sid: job.sid, alive: { self.alive(job) }) }
+        lock.lock(); inFlight -= 1; lastUse = Date(); lock.unlock()
+        DispatchQueue.main.async { if self.alive(job) { job.completion(out) } }
     }
 
     // MARK: Queue-confined work
@@ -80,24 +106,24 @@ final class KokoroEngine {
         return p
     }
 
-    private final class Ctx { let engine: KokoroEngine; let token: Int; init(_ e: KokoroEngine, _ t: Int) { engine = e; token = t } }
+    private final class Ctx { let alive: () -> Bool; init(_ a: @escaping () -> Bool) { alive = a } }
 
-    private func generate(text: String, sid: Int, token my: Int) -> [Float]? {
+    private func generate(text: String, sid: Int, alive: @escaping () -> Bool) -> [Float]? {
         guard let tts = ensureLoaded() else { return nil }
-        guard currentToken() == my else { return nil }
+        guard alive() else { return nil }
         var g = SherpaOnnxGenerationConfig()
         g.sid = Int32(sid); g.speed = 1.0; g.silence_scale = 0.2
-        let ctx = Ctx(self, my)
+        let ctx = Ctx(alive)
         let cb: SherpaOnnxGeneratedAudioProgressCallbackWithArg = { _, _, _, arg in
             let c = Unmanaged<Ctx>.fromOpaque(arg!).takeUnretainedValue()
-            return c.engine.currentToken() == c.token ? 1 : 0     // 0 aborts generation
+            return c.alive() ? 1 : 0     // 0 aborts generation
         }
         let t0 = Date()
         let au = withExtendedLifetime(ctx) { SherpaOnnxOfflineTtsGenerateWithConfig(tts, text, &g, cb, Unmanaged.passUnretained(ctx).toOpaque()) }
         guard let au else { return nil }
         defer { SherpaOnnxDestroyOfflineTtsGeneratedAudio(au) }
         let n = Int(au.pointee.n)
-        guard currentToken() == my else { return nil }
+        guard alive() else { return nil }
         let samples = n > 0 ? Array(UnsafeBufferPointer(start: au.pointee.samples, count: n)) : []
         appLog(String(format: "kokoro: synthesized %d chars -> %.2fs audio in %.2fs", text.count, Double(n) / Double(Self.sampleRate), Date().timeIntervalSince(t0)))
         return samples
