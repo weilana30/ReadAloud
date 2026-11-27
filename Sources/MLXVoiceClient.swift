@@ -1,11 +1,11 @@
 import Foundation
+import AppKit
 
 // Client for helper/tts_helper.py: a long-running Python child process that runs Qwen3-TTS 0.6B and Phonon 31M
-// (mlx-audio on MLX). Not wired into the app yet.
+// (mlx-audio on MLX). Owned by MLXManager; MLXPlayer plays the audio.
 //
-// Packaging notes for scripts/build.sh (not done yet):
-//   * copy the helper into the bundle:  mkdir -p "$CONTENTS/Resources" && cp "$ROOT/helper/tts_helper.py" "$CONTENTS/Resources/"
-//     (the client looks for Bundle.main "tts_helper.py", then ~/ReadAloud/helper/tts_helper.py).
+// Packaging: scripts/build.sh copies helper/tts_helper.py into Contents/Resources
+//   (the client looks for Bundle.main "tts_helper.py", then ~/ReadAloud/helper/tts_helper.py).
 //   * the Python venv is NOT bundled (venvs are not relocatable and are ~600 MB): it lives at
 //     ~/ReadAloud/Vendor/mlx-venv, created by scripts/setup-mlx.sh. Override with MLXVoiceClient.venvRoot
 //     or the READALOUD_MLX_VENV environment variable.
@@ -60,6 +60,8 @@ final class MLXVoiceClient: @unchecked Sendable {
     /// Called when an engine finished loading (`ms` is 0 if it was already loaded).
     var onLoaded: ((_ engine: MLXEngine, _ ms: Int) -> Void)?
 
+    /// Asked after an unexpected exit: false = stay down until the next speak/preload relaunches the helper lazily.
+    var restartAfterCrash: () -> Bool = { true }
     let callbackQueue: DispatchQueue
     let idleSeconds: Int
 
@@ -81,6 +83,8 @@ final class MLXVoiceClient: @unchecked Sendable {
     }
 
     deinit { shutdown() }
+
+    var pid: Int32? { lock.lock(); defer { lock.unlock() }; return process?.isRunning == true ? process?.processIdentifier : nil }
 
     // MARK: Public API
 
@@ -192,7 +196,7 @@ final class MLXVoiceClient: @unchecked Sendable {
         if failed.isEmpty { deliverError(nil, "MLX voice helper exited (status \(status))") }
         // Restart-on-crash: bring it back and reload whatever was loaded, so the next speak is fast.
         callbackQueue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, self.restartAfterCrash() else { return }
             for e in engines { self.send(["cmd": "load", "engine": e.rawValue]) }
         }
     }

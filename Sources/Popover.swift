@@ -149,7 +149,9 @@ struct PopoverView: View {
 
     private var playing: Bool { speaker.isSpeaking && !speaker.isPaused }
     private var loaded: Bool { speaker.isSpeaking || speaker.isPaused }
-    private var voiceChoices: [VoiceInfo] { VoiceCuration.top(speaker.voices, selected: speaker.voiceID) }
+    private var voiceChoices: [VoiceInfo] {
+        speaker.voices.contains { $0.id.hasPrefix("kokoro:") || $0.id.hasPrefix("mlx:") } ? speaker.voices : VoiceCuration.top(speaker.voices, selected: speaker.voiceID)
+    }
     private var currentVoice: VoiceInfo? { voiceChoices.first { $0.id == speaker.voiceID } }
     private var robotic: Bool { !voiceChoices.contains { $0.qualityRank >= 2 } }
 
@@ -211,6 +213,7 @@ struct PopoverView: View {
     private func start() {
         // Close the popover first so the window picker (and the target window) are not covered by it.
         NSApp.keyWindow?.orderOut(nil)
+        speaker.warmUp()      // load the selected MLX/Kokoro engine while the window picker is open
         Reader.shared.readWindowPicker()
     }
 

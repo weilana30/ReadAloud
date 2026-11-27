@@ -18,7 +18,7 @@ extension Speaker {
     }
 
     func kokoroSentence(_ idx: Int) {
-        guard kokoroActive, idx < sentences.count else { return }
+        guard kokoroActive || mlxActive, idx < sentences.count else { return }
         currentIndex = idx
         currentSentence = sentences[idx]
         currentWordRange = nil
@@ -37,12 +37,12 @@ extension Speaker {
     func prepareForTurn() { if kokoroActive { kokoro.prepareForTurn() } }
 
     /// Loads the Kokoro model in the background when the Kokoro voice is selected.
-    func warmUp() { if KokoroEngine.isAvailable, KokoroEngine.sid(of: voiceID) != nil { KokoroEngine.shared.preload() } }
+    func warmUp() { mlxWarmUp(); if KokoroEngine.isAvailable, KokoroEngine.sid(of: voiceID) != nil { KokoroEngine.shared.preload() } }
 
     #else
     func speculate(_ items: [String], urgent: Bool) {}
     func prepareForTurn() {}
-    func warmUp() {}
+    func warmUp() { mlxWarmUp() }
     #endif
 
     func log(_ message: String) {

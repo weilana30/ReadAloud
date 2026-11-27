@@ -7,7 +7,7 @@ final class KokoroEngine {
     static let shared = KokoroEngine()
     static let sampleRate = 24000
     /// Speaker ids inside voices.bin.
-    static let voices: [(id: Int, name: String)] = [(3, "Heart"), (2, "Bella"), (16, "Michael"), (21, "Emma")]
+    static let voices: [(id: Int, name: String)] = [(3, "Heart"), (26, "George")]   // af_heart, bm_george (v1.0 multi-lang voice order)
 
     /// Bundled model file: the full-precision model.onnx when present (clearly less hiss than int8, and faster on Apple silicon), else the int8 one.
     static var modelFile: String? {

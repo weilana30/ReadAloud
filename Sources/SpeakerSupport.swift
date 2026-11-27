@@ -19,17 +19,47 @@ struct VoiceGroup: Identifiable {
 struct SpeakItem { let text: String; let paragraph: Int }
 
 extension Speaker {
+    /// The voice picker's list: Qwen3 (Ryan, Serena), Kokoro (Heart, George), Phonon (Easton, Bryony), each engine only when installed.
+    /// Apple voices are only a silent fallback (see appleVoices) and are listed only when no neural engine is installed at all.
     static func installedVoices() -> [VoiceInfo] {
-        var out = AVSpeechSynthesisVoice.speechVoices().map { v in
-            VoiceInfo(id: v.identifier, name: v.name, language: v.language,
-                      quality: Self.qualityLabel(v.quality), qualityRank: v.quality.rawValue)
-        }
+        var out: [VoiceInfo] = []
+        let mlx = MLXVoiceClient.isAvailable
+        if mlx { out += mlxVoices.filter { $0.engine == .qwen3 }.map(mlxInfo) }
         #if KOKORO
-        if KokoroEngine.isAvailable {   // on-device neural voices, ranked above every Apple quality tier
-            out += KokoroEngine.voices.map { VoiceInfo(id: "kokoro:\($0.id)", name: $0.name, language: $0.id == 21 ? "en-GB" : "en-US", quality: "Natural", qualityRank: 4) }
+        if KokoroEngine.isAvailable {
+            out += KokoroEngine.voices.map { VoiceInfo(id: "kokoro:\($0.id)", name: $0.name, language: "en-US", quality: "Kokoro", qualityRank: 4) }
         }
         #endif
-        return out
+        if mlx { out += mlxVoices.filter { $0.engine == .phonon }.map(mlxInfo) }
+        return out.isEmpty ? appleVoices() : out
+    }
+
+    static let mlxVoices: [(engine: MLXEngine, voice: String, name: String)] = [
+        (.qwen3, "ryan", "Ryan"), (.qwen3, "serena", "Serena"), (.phonon, "easton", "Easton"), (.phonon, "bryony", "Bryony")]
+    private static func mlxInfo(_ v: (engine: MLXEngine, voice: String, name: String)) -> VoiceInfo {
+        VoiceInfo(id: "mlx:\(v.engine.rawValue):\(v.voice)", name: v.name, language: "en-US", quality: engineLabel(v.engine), qualityRank: 4)
+    }
+
+    static func appleVoices() -> [VoiceInfo] {
+        AVSpeechSynthesisVoice.speechVoices().map { v in
+            VoiceInfo(id: v.identifier, name: v.name, language: v.language, quality: Self.qualityLabel(v.quality), qualityRank: v.quality.rawValue)
+        }
+    }
+
+    /// "mlx:qwen3:ryan" -> (qwen3, "ryan")
+    static func mlxVoice(of id: String) -> (engine: MLXEngine, voice: String)? {
+        let p = id.split(separator: ":")
+        guard p.count == 3, p[0] == "mlx", let e = MLXEngine(rawValue: String(p[1])) else { return nil }
+        return (e, String(p[2]))
+    }
+
+    static func engineLabel(_ e: MLXEngine) -> String { e == .qwen3 ? "Qwen" : "Phonon" }
+
+    /// Ava (Premium) if installed, else the best installed English Apple voice.
+    static func fallbackAppleVoice() -> VoiceInfo? {
+        let apple = appleVoices()
+        return apple.first { $0.id == "com.apple.voice.premium.en-US.Ava" } ?? apple.first { VoiceCuration.baseName($0) == "Ava" && $0.language == "en-US" }
+            ?? VoiceCuration.ranked(apple).first ?? apple.first
     }
 
     static func qualityLabel(_ q: AVSpeechSynthesisVoiceQuality) -> String {
@@ -93,6 +123,27 @@ extension Speaker {
             i = cut
         }
         return out.count > 1 ? out : nil
+    }
+
+    /// Word start fractions inside a sentence: words weighted by character count plus a pause allowance after punctuation.
+    static func wordTimes(_ sentence: String) -> [(range: NSRange, from: Double)] { timing(sentence).words }
+
+    /// Word timing plus the sentence's total weight and the weight of its trailing punctuation pause (MLX sentence-boundary estimates).
+    static func timing(_ sentence: String) -> (words: [(range: NSRange, from: Double)], total: Double, pause: Double) {
+        let toks = WordMapper.tokenize(sentence).filter { !$0.norm.isEmpty }
+        func pause(_ t: String) -> Double {
+            switch t.last {
+            case ",": return 2.5
+            case ";", ":": return 3.5
+            case ".", "!", "?", "\u{2026}": return 5
+            case "\u{2014}", "\u{2013}": return 2
+            default: return 0
+            }
+        }
+        let ws = toks.map { Double($0.text.count) + pause($0.text) }, total = ws.reduce(0, +)
+        var acc = 0.0, out: [(range: NSRange, from: Double)] = []
+        for (i, t) in toks.enumerated() { out.append((t.range, total > 0 ? acc / total : 0)); acc += ws[i] }
+        return (out, total, toks.last.map { pause($0.text) } ?? 0)
     }
 
     /// 1.0x = Default rate; above 1 scales linearly toward Max (reached at 2.5x), below 1 linearly toward the midpoint of Min and Default at 0.5x (Min itself is unusably slow).

@@ -15,7 +15,7 @@ enum VoiceCuration {
         v.name.split(separator: "(").first.map { $0.trimmingCharacters(in: .whitespaces) } ?? v.name
     }
 
-    static func label(_ v: VoiceInfo) -> String { "\(baseName(v)) · \(v.quality == "Default" ? "Standard" : v.quality)" }
+    static func label(_ v: VoiceInfo) -> String { "\(baseName(v)) · \(v.quality == "Default" ? "Standard" : v.quality)" }   // "Heart · Kokoro", "Ryan · Qwen"
 
     static func isCandidate(_ v: VoiceInfo) -> Bool {
         let id = v.id.lowercased()

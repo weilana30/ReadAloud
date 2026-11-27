@@ -231,7 +231,7 @@ final class KokoroPlayer {
         let pad = paraGap(idx)
         guard let buf = makeBuffer(samples, pad: len - samples.count + pad) else { return }
         let start = place(buf, speechLen: len, pad: pad, idx: idx, label: "")
-        entries.append(Entry(idx: idx, start: start, len: len, total: len + pad, words: Self.wordTimes(text(idx))))
+        entries.append(Entry(idx: idx, start: start, len: len, total: len + pad, words: Speaker.wordTimes(text(idx))))
         TL.audioReady(idx)
     }
 
@@ -240,7 +240,7 @@ final class KokoroPlayer {
         let len = samples.isEmpty ? Int(0.2 * Self.sr) : samples.count
         guard let buf = makeBuffer(samples, pad: len - samples.count) else { return }
         let start = place(buf, speechLen: len, pad: 0, idx: idx, label: " (lead)")
-        entries.append(Entry(idx: idx, start: start, len: Int(Double(len) / leadFrac), total: len, words: Self.wordTimes(text(idx))))
+        entries.append(Entry(idx: idx, start: start, len: Int(Double(len) / leadFrac), total: len, words: Speaker.wordTimes(text(idx))))
         TL.audioReady(idx)
     }
 
@@ -297,26 +297,6 @@ final class KokoroPlayer {
         guard w > lastWord, w < e.words.count else { return }
         lastWord = w
         onWord(e.idx, e.words[w].range)
-    }
-
-    /// Word start fractions inside a sentence: words weighted by character count plus a pause allowance after punctuation.
-    static func wordTimes(_ sentence: String) -> [(range: NSRange, from: Double)] {
-        let toks = WordMapper.tokenize(sentence).filter { !$0.norm.isEmpty }
-        func weight(_ t: String) -> Double {
-            var w = Double(t.count)
-            switch t.last {
-            case ",": w += 2.5
-            case ";", ":": w += 3.5
-            case ".", "!", "?", "…": w += 5
-            case "—", "–": w += 2
-            default: break
-            }
-            return w
-        }
-        let ws = toks.map { weight($0.text) }, total = ws.reduce(0, +)
-        var acc = 0.0, out: [(NSRange, Double)] = []
-        for (i, t) in toks.enumerated() { out.append((t.range, total > 0 ? acc / total : 0)); acc += ws[i] }
-        return out
     }
 }
 #endif

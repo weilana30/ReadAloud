@@ -59,6 +59,9 @@ struct ReadAloudApp: App {
                 DispatchQueue.main.asyncAfter(deadline: .now() + at) { appLog("debug-speed: \(v)"); s.speed = v }
             }
         }
+        // Debug: --debug-voice <id> selects a voice; --debug-preload loads its MLX engine after 1 s (cold-start timing).
+        if let i = args.firstIndex(of: "--debug-voice"), i + 1 < args.count { s.voiceID = args[i + 1] }
+        if args.contains("--debug-preload") { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { s.warmUp() } }
         SelfTest.configure(args: args, speaker: s)
         if args.contains("--render-book") { Reader.shared.debugForceBook() }
         if let i = args.firstIndex(of: "--debug-close-after"), i + 1 < args.count, let secs = Double(args[i + 1]) {

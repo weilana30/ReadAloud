@@ -20,12 +20,13 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
             #if KOKORO
             if kokoroActive { kokoro.setRate(speed); log("speed -> \(String(format: "%.2f", speed))x (live, no resynthesis)"); return }
             #endif
+            if mlxActive { mlx.setRate(speed); log("speed -> \(String(format: "%.2f", speed))x (live, no resynthesis)"); return }
             scheduleRestart()
         }
     }
 
-    @Published private(set) var voices: [VoiceInfo] = []
-    @Published private(set) var voiceGroups: [VoiceGroup] = []
+    @Published var voices: [VoiceInfo] = []
+    @Published var voiceGroups: [VoiceGroup] = []
     static let autoUpgradedKey = "autoUpgradedVoice"
     static let autoUpgradedKokoroKey = "autoUpgradedKokoro"
     #if KOKORO
@@ -51,11 +52,15 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     }()
     #endif
 
+    /// True while the MLX backend (Qwen3 / Phonon through the helper process) owns playback; `mlxFailed` = fell back to Apple for the session.
+    var mlxActive = false, mlxFailed = false
+    lazy var mlx: MLXPlayer = makeMLXPlayer()
+
     private let synth = AVSpeechSynthesizer()
     var sentences: [String] = []
     var paragraphs: [Int] = []          // paragraph index per sentence
     var endedAtEnd = false              // queue ran dry; append() resumes playback
-    private var pendingStop: (() -> Void)?
+    var pendingStop: (() -> Void)?
     /// Bumped on every load; lets Reader notice that someone else replaced the queue.
     private(set) var loadGeneration = 0
     /// Called (main thread) whenever a sentence starts being spoken.
@@ -97,14 +102,7 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     override init() {
         let saved = UserDefaults.standard.string(forKey: Self.voiceKey)
         let all = Self.installedVoices()
-        // Best English: quality, then en-US, then a non-novelty (com.apple.voice.* / siri) id, then Samantha.
-        func score(_ v: VoiceInfo) -> [Int] {
-            [v.qualityRank, v.language == "en-US" ? 1 : 0,
-             v.id.hasPrefix("com.apple.voice.") || v.id.contains("siri") ? 1 : 0, v.name == "Samantha" ? 1 : 0]
-        }
-        let best = all.filter { $0.language.hasPrefix("en") }
-            .max { score($0).lexicographicallyPrecedes(score($1)) }
-        voiceID = all.contains { $0.id == saved } ? saved! : (best?.id ?? all.first?.id ?? "")
+        voiceID = Self.initialVoice(saved: saved, all: all)
         let s = UserDefaults.standard.double(forKey: Self.speedKey)
         speed = s == 0 ? 1.0 : min(2.5, max(0.5, s))
 
@@ -115,43 +113,6 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         reloadVoices(reason: "launch")
         NotificationCenter.default.addObserver(forName: AVSpeechSynthesizer.availableVoicesDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
             self?.reloadVoices(reason: "availableVoicesDidChange")
-        }
-    }
-
-    /// Re-reads the installed voices (new downloads show up without relaunching) and, once, upgrades a Standard saved voice to the best natural one.
-    func reloadVoices(reason: String) {
-        let all = Self.installedVoices()
-        // English first, then by language code; within a language best quality first, then name.
-        let sorted = all.sorted {
-            let e0 = $0.language.hasPrefix("en"), e1 = $1.language.hasPrefix("en")
-            if e0 != e1 { return e0 }
-            if $0.language != $1.language { return $0.language < $1.language }
-            if $0.qualityRank != $1.qualityRank { return $0.qualityRank > $1.qualityRank }
-            return $0.name < $1.name
-        }
-        let groups = Dictionary(grouping: sorted, by: \.language).map { lang, vs in
-            VoiceGroup(language: lang, title: Locale.current.localizedString(forIdentifier: lang) ?? lang, voices: vs)
-        }.sorted {
-            let e0 = $0.language.hasPrefix("en"), e1 = $1.language.hasPrefix("en")
-            if e0 != e1 { return e0 }
-            if e0 && (($0.language == "en-US") != ($1.language == "en-US")) { return $0.language == "en-US" }
-            return $0.language < $1.language
-        }
-        if sorted.map(\.id) != voices.map(\.id) { voices = sorted; voiceGroups = groups }
-        let top = VoiceCuration.top(sorted, selected: voiceID).map(VoiceCuration.label).joined(separator: ", ")
-        log("voices (\(reason)): \(sorted.count) installed; curated: \(top)")
-        let d = UserDefaults.standard
-        #if KOKORO
-        if KokoroEngine.isAvailable, !d.bool(forKey: Self.autoUpgradedKokoroKey) {
-            d.set(true, forKey: Self.autoUpgradedKokoroKey)
-            if let h = sorted.first(where: { $0.id == "kokoro:3" }) { voiceID = h.id; log("auto-selected Kokoro voice \(h.name) [\(h.quality)]") }
-        }
-        #endif
-        if !d.bool(forKey: Self.autoUpgradedKey), let cur = sorted.first(where: { $0.id == voiceID }), cur.qualityRank < 2,
-           let best = VoiceCuration.ranked(sorted).first, best.qualityRank >= 2 {
-            d.set(true, forKey: Self.autoUpgradedKey)
-            voiceID = best.id
-            log("auto-upgraded voice \(cur.name) -> \(best.name) [\(best.quality)]")
         }
     }
 
@@ -197,6 +158,7 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         #if KOKORO
         if kokoroActive { kokoro.queueGrew() }
         #endif
+        if mlxActive { mlx.queueGrew() }
     }
 
     /// Back button: start of the current paragraph; if that start was just reached (< 2 s) or back was tapped again within 1.5 s, the previous paragraph.
@@ -260,6 +222,7 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
             #if KOKORO
             if kokoroActive { kokoro.resume(); return }
             #endif
+            if mlxActive { mlx.resume(); return }
             if currentUtterance == nil { speak(at: currentIndex) }
         } else if !isSpeaking {
             speak(at: currentIndex >= sentences.count ? 0 : currentIndex)
@@ -271,6 +234,7 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         #if KOKORO
         if kokoroActive { kokoro.pause() }
         #endif
+        if mlxActive { mlx.pause() }
         synth.pauseSpeaking(at: .word)
         isPaused = true
     }
@@ -295,16 +259,22 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         if kokoroActive { kokoro.stop() }
         kokoroActive = false
         #endif
+        if mlxActive { mlx.stop() }
+        mlxActive = false
         synth.stopSpeaking(at: .immediate)
     }
 
-    private func speak(at index: Int) {
+    func speak(at index: Int) {
         stopCurrent()
         if synth.isPaused { synth.continueSpeaking() }
         guard index < sentences.count else { finish(); return }
         #if KOKORO
         if KokoroEngine.isAvailable, let sid = KokoroEngine.sid(of: voiceID) { speakKokoro(at: index, sid: sid); return }
         #endif
+        if let m = Self.mlxVoice(of: voiceID) {
+            if !mlxFailed { speakMLX(at: index, engine: m.engine, voice: m.voice); return }
+            notice = fallbackNotice(m.engine)
+        }
         if index == 0 || paragraphs[index - 1] != paragraphs[index] { paraStart = (paragraphs[index], Date()) }
         else if paragraphs[index] != paraStart.para { paraStart = (paragraphs[index], .distantPast) }
         // One utterance per run of sentences in the same paragraph (capped), so the voice keeps sentence-to-sentence prosody.
@@ -324,7 +294,7 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         }
         let text = sentences[index]
         let u = AVSpeechUtterance(string: joined)
-        u.voice = AVSpeechSynthesisVoice(identifier: voiceID)
+        u.voice = AVSpeechSynthesisVoice(identifier: appleVoiceID)
         u.rate = Self.rate(forSpeed: speed)
         u.preUtteranceDelay = 0
         u.postUtteranceDelay = 0.15
@@ -348,6 +318,7 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         #if KOKORO
         live = live || kokoroActive
         #endif
+        live = live || mlxActive
         guard isSpeaking, !isPaused, live else { return }
         let gen = loadGeneration
         let w = DispatchWorkItem { [weak self] in
@@ -366,6 +337,7 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         #if KOKORO
         kokoroActive = false
         #endif
+        mlxActive = false
     }
 
     // MARK: AVSpeechSynthesizerDelegate

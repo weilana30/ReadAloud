@@ -43,6 +43,10 @@ if [ ${#KOKORO_FLAGS[@]} -gt 0 ]; then
   codesign --force -s "$SIGN_ID" "$CONTENTS"/Frameworks/*.dylib
 fi
 
+# MLX voice helper (Qwen3 / Phonon): a script, nothing to sign. The Python venv stays outside the bundle (~/ReadAloud/Vendor/mlx-venv).
+mkdir -p "$CONTENTS/Resources"
+cp "$ROOT/helper/tts_helper.py" "$CONTENTS/Resources/"
+
 cat > "$CONTENTS/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
