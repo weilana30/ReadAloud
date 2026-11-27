@@ -1,8 +1,8 @@
 import AppKit
 import Combine
 
-/// Word-level reading highlight: click-through panel over the target window with a soft box on the current word
-/// and a fainter one under the current sentence's lines. On by default.
+/// Word-level reading highlight: click-through panel over the target window with a gliding accent-tinted pill on the
+/// current word and a fainter tint under the current sentence's lines (see HighlightView). On by default.
 final class Highlight: ObservableObject {
     static let shared = Highlight()
     static let key = "highlightSentence"
@@ -26,6 +26,7 @@ final class Highlight: ObservableObject {
     private var bag = Set<AnyCancellable>()
     private var timer: Timer?
     private var lastLogged = ""
+    private var hideGen = 0
 
     /// Follows the speaker: visible only while speaking and not paused; moves with each spoken word.
     func attach(speaker: Speaker) {
@@ -34,6 +35,7 @@ final class Highlight: ObservableObject {
             .sink { [weak self] sp, pa in self?.active = sp && !pa; self?.refresh() }
             .store(in: &bag)
         speaker.onWord = { [weak self] r in self?.wordLoc = r.location; self?.refresh() }
+        HighlightDemo.runIfRequested()
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in if self?.ctx != nil { self?.refresh() } }
     }
 
@@ -58,6 +60,8 @@ final class Highlight: ObservableObject {
     func clear() { ctx = nil; wordLoc = nil; refresh() }
 
     private func refresh() {
+        // Between sentences the next word map is built asynchronously: keep what is on screen instead of flickering.
+        if enabled, active, let c = ctx, c.map == nil, view?.isShowing == true, windowOrder(c) != nil { return }
         guard enabled, active, let c = ctx, let primary = NSScreen.screens.first, let order = windowOrder(c) else { hide(); return }
         func visible(_ r: CGRect) -> [CGRect] { clip(r, order: order) }
         var sentence = (c.map?.lines ?? c.frame.map { [$0] } ?? []).filter { $0.width > 4 && $0.height > 4 && c.win.intersects($0) }.flatMap(visible)
@@ -77,13 +81,23 @@ final class Highlight: ObservableObject {
         let f = NSRect(x: c.win.minX, y: primary.frame.height - c.win.maxY, width: c.win.width, height: c.win.height)
         if p.frame != f { p.setFrame(f, display: false) }
         view?.update(sentence: sentence, word: word, origin: c.win.origin, height: c.win.height)
+        hideGen += 1
         if !p.isVisible { p.orderFrontRegardless() }
     }
 
     private func hide() {
         view?.update(sentence: [], word: [], origin: .zero, height: 0)
-        if let p = panel, p.isVisible { p.orderOut(nil) }
+        hideGen += 1
+        let g = hideGen
+        // Let the fade-out finish before the panel leaves the screen.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { [weak self] in
+            if let self, g == self.hideGen, let p = self.panel, p.isVisible { p.orderOut(nil) }
+        }
     }
+
+    /// Debug/demo hooks (--demo-highlight): drive the overlay without a speaker.
+    func debugActivate() { active = true; refresh() }
+    func debugSetWord(_ loc: Int?) { wordLoc = loc; refresh() }
 
     /// Front-to-back normal windows above (and including) the target; nil if the target is not on screen or has moved.
     private func windowOrder(_ c: Ctx) -> [CGRect]? {
@@ -129,49 +143,5 @@ final class Highlight: ObservableObject {
         p.contentView = v
         panel = p; view = v
         return p
-    }
-}
-
-/// Layer-based drawing so the word box can glide (<= 0.12 s, instant with Reduce Motion).
-private final class HighlightView: NSView {
-    private var sentenceLayers: [CALayer] = []
-    private var wordLayers: [CALayer] = []
-
-    override init(frame: NSRect) { super.init(frame: frame); wantsLayer = true; layer?.backgroundColor = .clear }
-    required init?(coder: NSCoder) { fatalError() }
-
-    func update(sentence: [CGRect], word: [CGRect], origin: CGPoint, height: CGFloat) {
-        let accent = NSColor.controlAccentColor
-        let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        func local(_ r: CGRect, _ dx: CGFloat, _ dy: CGFloat) -> CGRect {
-            CGRect(x: r.minX - origin.x, y: height - (r.maxY - origin.y), width: r.width, height: r.height).insetBy(dx: dx, dy: dy)
-        }
-        sync(&sentenceLayers, count: sentence.count, color: accent.withAlphaComponent(0.10), radius: 4)
-        sync(&wordLayers, count: word.count, color: accent.withAlphaComponent(0.30), radius: 3)
-        CATransaction.begin(); CATransaction.setDisableActions(true)
-        for (l, r) in zip(sentenceLayers, sentence) { l.frame = local(r, -3, -2) }
-        CATransaction.commit()
-        CATransaction.begin()
-        CATransaction.setAnimationDuration(reduce ? 0 : 0.1)
-        if reduce { CATransaction.setDisableActions(true) }
-        for (l, r) in zip(wordLayers, word) {
-            let f = local(r, -2, -1.5)
-            if l.isHidden || l.frame == .zero { CATransaction.setDisableActions(true); l.frame = f; CATransaction.setDisableActions(reduce) }
-            else { l.frame = f }
-        }
-        CATransaction.commit()
-    }
-
-    private func sync(_ ls: inout [CALayer], count: Int, color: NSColor, radius: CGFloat) {
-        while ls.count < count {
-            let l = CALayer(); l.cornerRadius = radius; l.frame = .zero; layer?.addSublayer(l); ls.append(l)
-        }
-        CATransaction.begin(); CATransaction.setDisableActions(true)
-        for (i, l) in ls.enumerated() {
-            l.isHidden = i >= count
-            if i >= count { l.frame = .zero }
-            l.backgroundColor = color.cgColor
-        }
-        CATransaction.commit()
     }
 }
