@@ -89,6 +89,39 @@ struct ReadAloudApp: App {
                 print(t ?? "<nil>"); fflush(stdout); exit(0)
             }
         }
+        // Debug: --debug-scroll "dy@seconds[,key@seconds]" posts one pixel scroll (or a Page Down key) to Safari's page and logs the page y before/after.
+        if let i = args.firstIndex(of: "--debug-scroll"), i + 1 < args.count {
+            for step in args[i + 1].split(separator: ",") {
+                let a = step.split(separator: "@"); guard a.count == 2, let at = Double(a[1]) else { continue }
+                DispatchQueue.main.asyncAfter(deadline: .now() + at) {
+                    guard let app = NSWorkspace.shared.runningApplications.first(where: { $0.localizedName == "Safari" }),
+                          let t = Reader.windowForApp(pid: app.processIdentifier, name: "Safari", bundle: nil, titleContains: "Adaptive"),
+                          let page = AXTextSource.webPage(pid: t.pid, windowTitle: t.title, windowFrame: t.frame) else { appLog("debug-scroll: no page"); return }
+                    let y0 = AXWebContent.webY(page.web) ?? 0
+                    if a[0].hasPrefix("ax") {
+                        let d = Double(a[0].dropFirst(2)) ?? 0.02
+                        let sa = AXTextSource.attr(page.web, kAXParentAttribute) as! AXUIElement
+                        let kids = (AXTextSource.attr(sa, kAXChildrenAttribute) as? [AXUIElement]) ?? []
+                        for k in kids where AXTextSource.attr(k, kAXRoleAttribute) as? String == "AXScrollBar" {
+                            let v = AXTextSource.attr(k, kAXValueAttribute)
+                            let o = AXTextSource.attr(k, kAXOrientationAttribute)
+                            appLog("debug-scroll: scrollbar value=\(String(describing: v)) orientation=\(String(describing: o)) frame=\(String(describing: AXTextSource.frame(of: k)))")
+                            if let n = v as? Double, "\(o as Any)".contains("Vertical") {
+                                let r = AXUIElementSetAttributeValue(k, kAXValueAttribute as CFString, NSNumber(value: n + d))
+                                appLog("debug-scroll: set value -> \(r.rawValue)")
+                            }
+                        }
+                    } else if a[0] == "key" { Reader.postKey(121, pid: t.pid) } else if a[0] == "home" { Reader.postKey(115, pid: t.pid) } else { Reader.postScroll(Int32(a[0]) ?? 0, at: CGPoint(x: page.viewport.midX, y: page.viewport.midY), pid: t.pid, windowID: t.windowID) }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                        appLog("debug-scroll \(a[0]): page y \(Int(y0)) -> \(Int(AXWebContent.webY(page.web) ?? 0)) viewport=\(page.viewport)")
+                    }
+                }
+            }
+        }
+        if let i = args.firstIndex(of: "--dump-tree"), i + 1 < args.count {
+            let spec = args[i + 1], out = i + 2 < args.count ? args[i + 2] : nil
+            DispatchQueue.global().async { AXDump.run(spec: spec, out: out) }
+        }
         if let i = args.firstIndex(of: "--dump-ax"), i + 1 < args.count {
             let name = args[i + 1]
             DispatchQueue.global().async {

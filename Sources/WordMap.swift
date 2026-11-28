@@ -84,13 +84,14 @@ enum WordMapper {
         let al = align(toks, words)
         var boxes: [WordBox] = [], exact = 0
         var usedFallback: [CGRect] = []
+        var live: [CFHashCode: CGRect] = [:]   // current element frames: scrolling pages move their elements, so the captured frames go stale
         for (i, t) in toks.enumerated() {
             var rects: [CGRect] = []
             for wi in al[i] {
                 let w = words[wi]
                 if let r = w.rect { rects.append(r) }
-                else if let r = axRect(w) { rects.append(r) }
-                else if let f = w.fallback, !usedFallback.contains(f) { usedFallback.append(f) }
+                else if let r = axRect(w, live: liveFrame(w, &live)) { rects.append(r) }
+                else if let f = liveFrame(w, &live) ?? w.fallback, !usedFallback.contains(f) { usedFallback.append(f) }
             }
             if !rects.isEmpty { exact += 1 }
             boxes.append(WordBox(range: t.range, text: t.text, rects: rects))
@@ -104,8 +105,19 @@ enum WordMapper {
         return SentenceMap(words: boxes, lines: lines, exactCount: exact)
     }
 
+    private static func liveFrame(_ w: SourceWord, _ cache: inout [CFHashCode: CGRect]) -> CGRect? {
+        guard let el = w.ax else { return nil }
+        let k = CFHash(el)
+        if let f = cache[k] { return f }
+        AXUIElementSetMessagingTimeout(el, 0.3)
+        guard let f = AXTextSource.frame(of: el) else { return nil }
+        cache[k] = f
+        return f
+    }
+
     /// kAXBoundsForRange for a word inside an AX text element; nil when unsupported or implausible.
-    static func axRect(_ w: SourceWord) -> CGRect? {
+    /// `live` is the element's current frame (it moves when the page scrolls); the frame captured with the text is used when not given.
+    static func axRect(_ w: SourceWord, live: CGRect? = nil) -> CGRect? {
         guard let el = w.ax else { return nil }
         var cf = CFRange(location: w.range.location, length: w.range.length)
         guard let v = AXValueCreate(.cfRange, &cf) else { return nil }
@@ -115,7 +127,7 @@ enum WordMapper {
               let o = out, CFGetTypeID(o) == AXValueGetTypeID() else { return nil }
         var r = CGRect.zero
         guard AXValueGetValue(o as! AXValue, .cgRect, &r), r.width > 1, r.height > 1, r.height < 120 else { return nil }
-        if let f = w.fallback, !f.insetBy(dx: -6, dy: -6).contains(r) { return nil }
+        if let f = live ?? w.fallback, !f.insetBy(dx: -6, dy: -6).contains(r) { return nil }
         return r
     }
 }

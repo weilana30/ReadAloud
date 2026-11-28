@@ -16,6 +16,9 @@ final class Highlight: ObservableObject {
         let win: CGRect          // window frame (global, top-left) the rects were captured in
         let windowID: CGWindowID
         let frame: CGRect?       // coarse fallback: source frame of the sentence
+        let sentence: String
+        let words: [SourceWord]
+        let clip: CGRect?        // visible part of a scrolling page: nothing is drawn outside it (toolbar, status bar)
         var map: SentenceMap?
     }
     private var ctx: Ctx?
@@ -40,8 +43,8 @@ final class Highlight: ObservableObject {
     }
 
     /// A sentence started: maps its words to screen rects in the background, then shows them.
-    func begin(id: Int, sentence: String, words: [SourceWord], win: CGRect, windowID: CGWindowID, frame: CGRect?) {
-        ctx = Ctx(id: id, win: win, windowID: windowID, frame: frame, map: nil)
+    func begin(id: Int, sentence: String, words: [SourceWord], win: CGRect, windowID: CGWindowID, frame: CGRect?, clip: CGRect? = nil) {
+        ctx = Ctx(id: id, win: win, windowID: windowID, frame: frame, sentence: sentence, words: words, clip: clip, map: nil)
         wordLoc = nil
         refresh()
         guard enabled else { return }
@@ -50,6 +53,7 @@ final class Highlight: ObservableObject {
             DispatchQueue.main.async {
                 guard self.ctx?.id == id else { return }
                 self.ctx?.map = m
+                self.view?.setScrollShift(0); self.shiftDy = 0
                 appLog("hl map #\(id): \(m.exactCount)/\(m.words.count) words with exact boxes")
                 self.refresh()
             }
@@ -57,13 +61,43 @@ final class Highlight: ObservableObject {
     }
 
     /// Hides the overlay until the next sentence starts (stopped, page turning, content moved).
-    func clear() { ctx = nil; wordLoc = nil; refresh() }
+    func clear() { ctx = nil; wordLoc = nil; shiftDy = 0; view?.setScrollShift(0); refresh() }
+
+    // MARK: Following a scrolling page
+
+    private var shiftDy: CGFloat = 0
+
+    /// Screen rect of the word being spoken (from the last mapping; call after `rebuild` when the page has scrolled).
+    func currentWordRect() -> CGRect? {
+        guard let c = ctx, let m = c.map, let loc = wordLoc, let i = m.index(of: loc) else { return nil }
+        return m.words[i].rects.first
+    }
+
+    /// While the page scrolls under the overlay: moves everything by `dy` screen points (cumulative since the scroll began) without re-mapping.
+    func scrollShift(_ dy: CGFloat) { shiftDy = dy; view?.setScrollShift(dy) }
+
+    /// The page has moved: re-reads the current sentence's word boxes from Accessibility (element frames are live), then drops the temporary shift.
+    func rebuild(done: (() -> Void)? = nil) {
+        guard let c = ctx, enabled else { done?(); return }
+        let id = c.id
+        DispatchQueue.global(qos: .userInitiated).async {
+            let m = WordMapper.build(sentence: c.sentence, words: c.words, fallbackFrame: c.frame)
+            DispatchQueue.main.async {
+                if self.ctx?.id == id { self.ctx?.map = m; self.shiftDy = 0; self.view?.setScrollShift(0); self.refresh() }
+                done?()
+            }
+        }
+    }
 
     private func refresh() {
         // Between sentences the next word map is built asynchronously: keep what is on screen instead of flickering.
         if enabled, active, let c = ctx, c.map == nil, view?.isShowing == true, windowOrder(c) != nil { return }
         guard enabled, active, let c = ctx, let primary = NSScreen.screens.first, let order = windowOrder(c) else { hide(); return }
-        func visible(_ r: CGRect) -> [CGRect] { clip(r, order: order) }
+        func visible(_ r: CGRect) -> [CGRect] {
+            var p = clip(r, order: order)
+            if let cl = c.clip { p = p.map { $0.intersection(cl) }.filter { !$0.isNull && $0.width > 2 && $0.height > 2 } }
+            return p
+        }
         var sentence = (c.map?.lines ?? c.frame.map { [$0] } ?? []).filter { $0.width > 4 && $0.height > 4 && c.win.intersects($0) }.flatMap(visible)
         var word: [CGRect] = []
         if let m = c.map, let loc = wordLoc, let i = m.index(of: loc) {

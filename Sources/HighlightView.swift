@@ -44,6 +44,13 @@ final class HighlightView: NSView {
         CATransaction.commit()
     }
 
+    /// Temporary vertical offset (screen points, + = down) of everything drawn, used while the page scrolls under the overlay.
+    func setScrollShift(_ dy: CGFloat) {
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        layer?.sublayerTransform = dy == 0 ? CATransform3DIdentity : CATransform3DMakeTranslation(0, -dy, 0)
+        CATransaction.commit()
+    }
+
     func update(sentence: [CGRect], word: [CGRect], origin: CGPoint, height: CGFloat) {
         let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         func local(_ r: CGRect) -> CGRect { CGRect(x: r.minX - origin.x, y: height - (r.maxY - origin.y), width: r.width, height: r.height) }

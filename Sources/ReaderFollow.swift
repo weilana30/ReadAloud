@@ -11,6 +11,7 @@ extension Reader {
         gen += 1
         let g = gen, src = lastSource
         fetching = false; advanceOnAppend = false; holding = false; ended = false; lookahead = nil; meta = []
+        fs.stop()
         Highlight.shared.clear()
         speaker?.stop()   // immediate: no further old-page sentence can start; also drops speculative / lead audio
         speaker?.statusMessage = "Reading \(t.appName)…"

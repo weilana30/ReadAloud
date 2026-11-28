@@ -29,13 +29,14 @@ extension Reader {
     }
 
     /// AX first; if it yields fewer than ~40 words, OCR the window.
+    static var followWeb: AXUIElement?   // set while a scrolling web page is being followed (its position is the fingerprint)
     static var fakeIndex = 1   // the fake window's current page (1-based); our own turn increments it, a READALOUD_FAKE_MANUAL change sets it
     static var fakeBlankLeft = 0
     static var fakePages: Bool { ProcessInfo.processInfo.environment["READALOUD_FAKE_PAGES"] != nil }
     /// Why the last fetchChunk returned nil (a user-facing message); only meaningful right after a nil result.
     static var fetchIssue = "Nothing to read here"
     /// `early` (OCR only) receives the first complete sentences of the page as soon as a fast top-band pass has read them.
-    static func fetchChunk(_ t: ReadTarget, early: (([String]) -> Void)? = nil) async -> Chunk? {
+    static func fetchChunk(_ t: ReadTarget, early: (([String]) -> Void)? = nil, followAfter: (norm: String, index: Int)? = nil) async -> Chunk? {
         fetchIssue = "Nothing to read here"
         // Test hook: READALOUD_FAKE_PAGES=<dir> serves 1.txt, 2.txt, ... (one per fetch) when real page-turn keys cannot be posted.
         // READALOUD_FAKE_DELAY_MS simulates OCR time per fetch; READALOUD_FAKE_SOURCE=ocr reports the pages as OCR'd (with a top-band early result).
@@ -55,6 +56,13 @@ extension Reader {
             }
             TL.mark("capture")
             return paras.isEmpty ? nil : Chunk(paras: paras, frames: paras.map { _ in nil }, source: ocr ? "ocr" : "ax")
+        }
+        if ProcessInfo.processInfo.environment["READALOUD_FORCE_OCR"] == nil {
+            switch await webChunk(t, after: followAfter) {
+            case .chunk(let c): return c
+            case .failed: return nil
+            case .notWeb: break
+            }
         }
         let ax = ProcessInfo.processInfo.environment["READALOUD_FORCE_OCR"] != nil ? [] : AXTextSource.visibleText(pid: t.pid, windowTitle: t.title, windowFrame: t.frame)   // env: test hook
         if ax.reduce(0, { $0 + $1.text.split(whereSeparator: \.isWhitespace).count }) >= 40 {
@@ -132,6 +140,9 @@ extension Reader {
 
     static func fingerprint(_ t: ReadTarget, source: String) async -> Fingerprint {
         if fakePages { return Fingerprint(pixels: nil, text: "fake\(fakeIndex)") }   // test hook: the real window never changes, and must not look like the user moving
+        if source == "ax", let w = followWeb {   // scrolling web page: the page's top edge is the position
+            return Fingerprint(pixels: nil, text: AXWebContent.webY(w).map { "web\(Int($0))" } ?? "")
+        }
         if source == "ax" {
             let c = AXTextSource.visibleText(pid: t.pid, windowTitle: t.title, windowFrame: t.frame).first
             return Fingerprint(pixels: nil, text: c.map { "\($0.text.prefix(200))|\(Int($0.frame.minX)),\(Int($0.frame.minY))" } ?? "")
@@ -141,6 +152,7 @@ extension Reader {
 
     /// Fingerprint of an already fetched AX chunk (same format as fingerprint(), without walking the tree again).
     static func axFingerprint(_ c: Chunk) -> Fingerprint {
+        if let w = c.follow?.web { return Fingerprint(pixels: nil, text: AXWebContent.webY(w).map { "web\($0 == 0 ? 0 : Int($0))" } ?? "") }
         if fakePages { return Fingerprint(pixels: nil, text: "fake\(fakeIndex)") }
         return Fingerprint(pixels: nil, text: c.paras.first.map { "\($0.prefix(200))|\(Int(c.frames.first??.minX ?? 0)),\(Int(c.frames.first??.minY ?? 0))" } ?? "")
     }
@@ -210,5 +222,45 @@ extension Reader {
         if let prev, prev.processIdentifier != t.pid { prev.activate(options: []) }
         appLog("page turn: background key ignored; activate fallback \(ok ? "worked" : "also failed (end of document?)")")
         return (ok ? "activate" : "no-change", w2.settled)
+    }
+}
+
+// MARK: Web pages (browsers)
+
+extension Reader {
+    enum WebFetch { case chunk(Chunk), failed, notWeb }
+    /// Words fetched per chunk in follow-along mode (the next chunk is fetched when the reader gets within two paragraphs of the end).
+    static let followChunkWords = 700
+    private static let chromium = ["com.google.Chrome", "org.chromium", "com.microsoft.edgemac", "com.brave.Browser", "company.thebrowser", "com.vivaldi", "com.operasoftware"]
+
+    /// Page text for a browser window: content only (see AXWebContent). `after` continues behind the paragraph a previous chunk ended with.
+    static func webChunk(_ t: ReadTarget, after: (norm: String, index: Int)?) async -> WebFetch {
+        let bid = NSRunningApplication(processIdentifier: t.pid)?.bundleIdentifier ?? ""
+        var page = AXTextSource.webPage(pid: t.pid, windowTitle: t.title, windowFrame: t.frame)
+        if page == nil, chromium.contains(where: { bid.hasPrefix($0) }) {
+            AXWebContent.enableChromiumAccessibility(pid: t.pid)
+            for _ in 0..<4 where page == nil { try? await Task.sleep(nanoseconds: 350_000_000); page = AXTextSource.webPage(pid: t.pid, windowTitle: t.title, windowFrame: t.frame) }
+        }
+        guard let page else { return .notWeb }
+        let paras = page.paras, vp = page.viewport
+        let total = paras.reduce(0) { $0 + $1.text.split(whereSeparator: \.isWhitespace).count }
+        guard total >= 5 else { fetchIssue = "No readable text on this page"; return .failed }
+        let autoTurn = (UserDefaults.standard.object(forKey: autoTurnKey) as? Bool) ?? true
+        var start: Int
+        if let a = after {
+            let hits = paras.indices.filter { norm(paras[$0].text) == a.norm }
+            guard let h = hits.min(by: { abs($0 - a.index) < abs($1 - a.index) }) else { appLog("web: lost my place (last paragraph read is gone from the page)"); fetchIssue = "Lost my place on the page"; return .failed }
+            start = h + 1
+        } else { start = AXWebContent.firstVisible(paras, viewport: vp) }
+        guard start < paras.count else { fetchIssue = page.stoppedAtReferences ? "End of article" : "End of page"; return .failed }
+        var take: [AXChunk] = [], words = 0
+        for p in paras[start...] {
+            if after == nil, !autoTurn, !take.isEmpty, p.frame.minY >= vp.maxY { break }   // auto-turn off: the visible text only
+            take.append(p); words += p.text.split(whereSeparator: \.isWhitespace).count
+            if (autoTurn || after != nil), words >= followChunkWords { break }
+        }
+        let last = take.last.map { (norm: norm($0.text), index: start + take.count - 1) }
+        return .chunk(Chunk(paras: take.map(\.text), frames: take.map { $0.frame }, source: "ax", words: AXTextSource.words(of: take), win: t.frame,
+                            follow: FollowInfo(web: page.web, viewport: vp, last: last)))
     }
 }

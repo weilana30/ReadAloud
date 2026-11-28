@@ -17,11 +17,16 @@ struct ChunkMeta {
     var partial = false          // trailing unterminated sentence of a page (its remainder is on the next page)
     var lastLoc: Int?            // UTF-16 offset of the final word inside `text`
     var lastWord = ""
+    var para = 0                 // paragraph number (queue-wide), for fetching ahead
+    var clip: CGRect?            // visible part of a scrolling page (highlight is drawn inside it only)
 }
 typealias QItem = (text: String, para: Int, frame: CGRect?, partial: Bool)
 
 /// `words`/`win`: on-screen word boxes (or AX elements) and the window frame they were captured in, for word highlighting.
-struct Chunk { var paras: [String]; var frames: [CGRect?]; var source: String; var words: [SourceWord] = []; var win: CGRect = .zero }
+struct Chunk { var paras: [String]; var frames: [CGRect?]; var source: String; var words: [SourceWord] = []; var win: CGRect = .zero; var follow: FollowInfo? }
+/// A chunk read from a scrolling web page ("follow along" mode): the page's AXWebArea (its y is the scroll position), the visible rectangle,
+/// and where this chunk ended in the page's paragraph list (the next fetch continues after it).
+struct FollowInfo { let web: AXUIElement; let viewport: CGRect; var last: (norm: String, index: Int)? }
 struct Fingerprint { var pixels: [UInt8]?; var text: String? }
 
 /// The reading engine: picks a text source per window, keeps the Speaker queue fed across pages, and follows the user.
@@ -67,6 +72,9 @@ final class Reader: ObservableObject {
     var lastFP: Fingerprint?
     var lookahead: (chunk: Int, norms: [String])?   // AX text read from below the visible area before scrolling
     var speakerGen = -1
+    var followMode = false               // reading a scrolling web page: text is fetched ahead, the page follows the spoken line
+    var followLast: (norm: String, index: Int)?
+    let fs = FollowState()
     private var lastSel: String?
     private var timer: Timer?
     private var hooked = false
@@ -121,6 +129,7 @@ final class Reader: ObservableObject {
     func cancel() {
         gen += 1; target = nil; timer?.invalidate(); timer = nil; fetching = false; moving = false; holding = false; advanceOnAppend = false
         readingApp = nil; pageNo = nil; isBookLike = false; Highlight.shared.clear()
+        followMode = false; followLast = nil; Reader.followWeb = nil; fs.reset()
     }
 
     /// Full stop (control bar close): speech, monitoring, prefetch, highlight and loaded text are all dropped. Saved positions are kept.
@@ -164,10 +173,12 @@ final class Reader: ObservableObject {
         meta = []; chunkNo = 1; onScreenChunk = 1; paraCounter = 0; ended = false; fetching = false; advanceOnAppend = false
         moving = false; turnSettled = false; suppressUntil = Date().addingTimeInterval(0.3)
         lastSource = c.source; lastFP = fp
+        followMode = c.follow != nil; followLast = c.follow?.last; Reader.followWeb = c.follow?.web
+        fs.reset(); fs.web = c.follow?.web; fs.viewport = c.follow?.viewport ?? .zero
         var items = ingest(c, first: true).items
         guard !items.isEmpty else { fail("Nothing to read here"); return }
         readingApp = t.appName; pageNo = Reader.bookIDs.contains(t.bundleID ?? "") ? 1 : nil
-        isBookLike = Reader.pagedIDs.contains(t.bundleID ?? ""); holding = false
+        isBookLike = Reader.pagedIDs.contains(t.bundleID ?? "") || followMode; holding = false
         if let w = startWord, let k = Reader.sentenceOfWord(w, texts: items.map(\.text), words: c.words), k > 0 {
             appLog("jump: starting at sentence \(k) of visible text")
             items.removeFirst(k)
@@ -192,7 +203,7 @@ final class Reader: ObservableObject {
         meta += items.map { it in
             let last = WordMapper.tokenize(it.text).last { !$0.norm.isEmpty }
             return ChunkMeta(norm: Reader.norm(it.text), source: c.source, chunk: chunkNo, frame: it.frame, words: c.words, win: c.win,
-                             text: it.text, partial: it.partial, lastLoc: last?.range.location, lastWord: last?.text ?? "")
+                             text: it.text, partial: it.partial, lastLoc: last?.range.location, lastWord: last?.text ?? "", para: it.para, clip: c.follow?.viewport)
         }
     }
 
@@ -225,7 +236,7 @@ final class Reader: ObservableObject {
         }
         let novel = !s.isEmpty
         paraCounter += c.paras.count
-        if let last = s.last, let ch = last.text.last, !Reader.terminals.contains(ch), !Reader.isHeading(last.text, in: c) { s[s.count - 1].partial = true }
+        if c.follow == nil, let last = s.last, let ch = last.text.last, !Reader.terminals.contains(ch), !Reader.isHeading(last.text, in: c) { s[s.count - 1].partial = true }
         return (s, novel, dropped)
     }
 
@@ -257,9 +268,10 @@ final class Reader: ObservableObject {
         if restart { SelfTest.shared.voiceRestart() } else { SelfTest.shared.record(text) }
         appLog("spoken #\(i)\(restart ? " (restarted after voice switch)" : "") src=\(m.source) chunk=\(m.chunk)\(m.partial ? " (split)" : ""): \(text.prefix(70))")
         UserDefaults.standard.set(["s": text, "i": i], forKey: posKey(t))
-        if !fetching && m.chunk == onScreenChunk {
-            Highlight.shared.begin(id: i, sentence: text, words: m.words, win: m.win, windowID: t.windowID, frame: m.frame)
+        if followMode || (!fetching && m.chunk == onScreenChunk) {   // a scrolling page keeps all fetched text on screen (live AX frames)
+            Highlight.shared.begin(id: i, sentence: text, words: m.words, win: m.win, windowID: t.windowID, frame: m.frame, clip: m.clip)
         } else { Highlight.shared.clear() }   // page is being turned / content on screen is not this sentence's page
+        if followMode, autoTurnPages, !fetching, !ended, !holding, let lastPara = meta.last?.para, lastPara - m.para <= 2 { prefetchFollow("within 2 paragraphs of the end") }
     }
 
     /// Word callback: the final word of the last queued sentence is the last word on the page.
@@ -281,7 +293,7 @@ final class Reader: ObservableObject {
         if !holding && !fetching && !ended { requestTurn("turn requested after last sentence finished (no word callback)") }
         guard holding else { return }
         Highlight.shared.clear()
-        speaker.notice = "End of page — turn the page to continue"
+        speaker.notice = followMode ? "End of visible text — scroll to continue" : "End of page — turn the page to continue"
         appLog("end of page: paused, waiting for the user to turn the page")
     }
 
@@ -296,6 +308,7 @@ final class Reader: ObservableObject {
     }
 
     private func prefetch() {
+        if followMode { prefetchFollow("requested"); return }
         guard let t0 = target else { return }
         fetching = true; turnAt = Date()
         TL.begin("turn"); speaker?.prepareForTurn()
@@ -352,13 +365,14 @@ final class Reader: ObservableObject {
         }
     }
 
-    private func append(_ c: Chunk?, path: String) {
+    func append(_ c: Chunk?, path: String) {
         guard let speaker else { return }
         guard let c else { finishDocument("fetch failed: \(Reader.fetchIssue)"); return }
         chunkNo += 1; lastSource = c.source
         if pageNo != nil { pageNo = chunkNo }
+        if let f = c.follow { followLast = f.last ?? followLast; fs.viewport = f.viewport }
         let r = ingest(c, first: false)
-        if !r.novel { finishDocument("no new text after page turn (\(path))"); return }
+        if !r.novel { finishDocument(followMode ? "no more text below the last paragraph read" : "no new text after page turn (\(path))"); return }
         onScreenChunk = chunkNo
         register(r.items, c)
         let old = speaker.sentenceCount, adv = advanceOnAppend
@@ -371,13 +385,13 @@ final class Reader: ObservableObject {
         scheduleLookahead()
     }
 
-    private func finishDocument(_ why: String) {
+    func finishDocument(_ why: String) {
         ended = true; advanceOnAppend = false
         appLog("end of document: \(why)")
         SelfTest.shared.documentEnded()
     }
 
-    private func windowGone() {
+    func windowGone() {
         fetching = false
         guard let speaker, !speaker.isPaused else { return }
         appLog("window closed: pausing"); speaker.pause(); speaker.notice = "Window closed — paused"
@@ -406,6 +420,7 @@ final class Reader: ObservableObject {
                 }
             } else { lastSel = nil }
         }
+        if followMode { followStep(t); return }
         guard detectionAllowed else { return }
         ticking = true
         let g = gen, src = lastSource

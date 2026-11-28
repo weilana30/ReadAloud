@@ -19,13 +19,18 @@ extension Reader {
         return false
     }
 
-    /// Queue index of the sentence containing the word under `p` (within the on-screen chunk), with the word's normalised text.
+    /// Queue index of the sentence containing the word under `p` (within the on-screen chunk; on a scrolling page any fetched chunk), with the word's normalised text.
+    /// Word boxes are read from Accessibility at click time, so they follow the page after our own scrolling.
     private func sentence(at p: CGPoint, pid: pid_t) -> (Int, String)? {
-        let idxs = meta.indices.filter { meta[$0].chunk == onScreenChunk }
-        guard let f = idxs.first else { return nil }
-        let words = meta[f].words
-        guard let wi = Reader.hitWord(p, words: words, pid: pid), let k = Reader.sentenceOfWord(wi, texts: idxs.map { meta[$0].text }, words: words) else { return nil }
-        return (idxs[k], words[wi].norm)
+        let chunks = followMode ? Array(Set(meta.map(\.chunk))).sorted() : [onScreenChunk]
+        for ch in chunks {
+            let idxs = meta.indices.filter { meta[$0].chunk == ch }
+            guard let f = idxs.first else { continue }
+            let words = meta[f].words
+            guard let wi = Reader.hitWord(p, words: words, pid: pid), let k = Reader.sentenceOfWord(wi, texts: idxs.map { meta[$0].text }, words: words) else { continue }
+            return (idxs[k], words[wi].norm)
+        }
+        return nil
     }
 
     private func refetchJump(at p: CGPoint, t: ReadTarget) {
@@ -90,7 +95,7 @@ extension Reader {
             }
         }
         // No range lookup: compare against per-word bounds instead.
-        return mine.first { i in WordMapper.axRect(words[i]).map { $0.insetBy(dx: -3, dy: -2).contains(p) } ?? false }
+        return mine.first { i in WordMapper.axRect(words[i], live: words[i].ax.flatMap { AXTextSource.frame(of: $0) }).map { $0.insetBy(dx: -3, dy: -2).contains(p) } ?? false }
     }
 
     /// Sentence (index into `texts`) that owns source word `wi`; sentences are aligned to the word list in reading order.

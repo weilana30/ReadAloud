@@ -13,6 +13,7 @@ struct AXPart {
     let text: String
     let offset: Int     // UTF-16 offset of `text` inside the element's own value (leading whitespace trimmed)
     let frame: CGRect
+    var skip: [NSRange] = []   // UTF-16 ranges of `text` that are not spoken (citation markers); kept out of the highlight word list
 }
 
 enum AXTextSource {
@@ -135,12 +136,21 @@ enum AXTextSource {
         return mergeLines(chunks)
     }
 
+    /// The page of a browser window (nil when the window has no web area).
+    static func webPage(pid: pid_t, windowTitle: String?, windowFrame: CGRect?) -> AXWebContent.Page? {
+        guard isTrusted(prompt: false) else { return nil }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 1.0)
+        guard let window = findWindow(app: app, title: windowTitle, frame: windowFrame) else { return nil }
+        return AXWebContent.page(window: window)
+    }
+
     /// Preview's title-bar subtitle ("<file>.pdf Page 2 of 8") shows up in the AX tree as text; it is not page content.
     static func isPageChrome(_ t: String) -> Bool {
         t.count < 140 && t.range(of: #"(^|\s)Page\s+\d+\s+of\s+\d+$"#, options: .regularExpression) != nil
     }
 
-    private static func findWindow(app: AXUIElement, title: String?, frame f: CGRect?) -> AXUIElement? {
+    static func findWindow(app: AXUIElement, title: String?, frame f: CGRect?) -> AXUIElement? {
         let wins = (attr(app, kAXWindowsAttribute) as? [AXUIElement]) ?? []
         if let title, !title.isEmpty, let w = wins.first(where: { attr($0, kAXTitleAttribute) as? String == title }) { return w }
         if let f, let w = wins.first(where: { win in
@@ -202,17 +212,20 @@ enum AXTextSource {
 
     /// Flat word list (reading order) for the chunks; rects are resolved lazily per sentence via WordMapper.
     static func words(of chunks: [AXChunk]) -> [SourceWord] {
-        chunks.flatMap { $0.parts.flatMap { WordMapper.sourceWords($0.text, offset: $0.offset, ax: $0.el, fallback: $0.frame) } }
+        chunks.flatMap { $0.parts.flatMap { p -> [SourceWord] in
+            let w = WordMapper.sourceWords(p.text, offset: p.offset, ax: p.el, fallback: p.frame)
+            return p.skip.isEmpty ? w : w.filter { x in !p.skip.contains { NSIntersectionRange($0, x.range).length > 0 } }
+        } }
     }
 
     // MARK: Helpers
 
-    private static func attr(_ el: AXUIElement, _ name: String) -> CFTypeRef? {
+    static func attr(_ el: AXUIElement, _ name: String) -> CFTypeRef? {
         var v: CFTypeRef?
         return AXUIElementCopyAttributeValue(el, name as CFString, &v) == .success ? v : nil
     }
 
-    private static func frame(of el: AXUIElement) -> CGRect? {
+    static func frame(of el: AXUIElement) -> CGRect? {
         guard let p = attr(el, kAXPositionAttribute), let s = attr(el, kAXSizeAttribute) else { return nil }
         var pt = CGPoint.zero, sz = CGSize.zero
         guard AXValueGetValue(p as! AXValue, .cgPoint, &pt), AXValueGetValue(s as! AXValue, .cgSize, &sz) else { return nil }

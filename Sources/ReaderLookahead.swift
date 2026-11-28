@@ -16,7 +16,7 @@ extension Reader {
 
     func scheduleLookahead() {
         lookahead = nil
-        guard Fast.on, lastSource == "ax", let t0 = target, autoTurnPages || !isBookLike else { return }
+        guard Fast.on, !followMode, lastSource == "ax", let t0 = target, autoTurnPages || !isBookLike else { return }
         let g = gen, ch = chunkNo
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.4) {
             guard let t = Reader.currentWindow(t0) else { return }
