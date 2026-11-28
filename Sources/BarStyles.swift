@@ -1,7 +1,6 @@
 import SwiftUI
 import AppKit
 
-/// Round hover/press feedback for the orb's three buttons.
 struct BarButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View { BarButtonBody(configuration: configuration) }
     struct BarButtonBody: View {
@@ -9,9 +8,9 @@ struct BarButtonStyle: ButtonStyle {
         @State private var hovering = false
         var body: some View {
             configuration.label
-                .font(.system(size: 12, weight: .semibold))
+                .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(.primary)
-                .frame(width: 28, height: 28)
+                .frame(width: 30, height: 30)
                 .background(Circle().fill(Color.primary.opacity(configuration.isPressed ? 0.2 : hovering ? 0.12 : 0)))
                 .contentShape(Circle())
                 .onHover { hovering = $0 }
@@ -26,4 +25,19 @@ struct BarVisualEffect: NSViewRepresentable {
         return v
     }
     func updateNSView(_ v: NSVisualEffectView, context: Context) {}
+}
+
+/// Control-bar toggle for "Turn pages automatically" (shown only for book-like targets).
+struct PageTurnToggle: View {
+    @ObservedObject var reader: Reader
+    var body: some View {
+        Button { reader.autoTurnPages.toggle() } label: {
+            Image(systemName: "book.pages")
+                .symbolVariant(reader.autoTurnPages ? .fill : .none)
+                .foregroundStyle(reader.autoTurnPages ? Color.accentColor : Color.secondary)
+        }
+        .help("Turn pages automatically")
+        .accessibilityLabel("Turn pages automatically")
+        .accessibilityValue(reader.autoTurnPages ? "On" : "Off")
+    }
 }

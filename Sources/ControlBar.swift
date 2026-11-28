@@ -9,13 +9,22 @@ private func barLog(_ m: String) {
     if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(d); try? h.close() } else { try? d.write(to: url) }
 }
 
+func uiAnimation() -> Animation? {
+    NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? nil : .easeInOut(duration: 0.25)
+}
+private func barAnimation() -> Animation? { uiAnimation() }
+
+private let speedPresets: [Double] = [0.8, 1.0, 1.25, 1.5, 1.75, 2.0]
+
+private func speedLabel(_ v: Double) -> String {
+    var s = String(format: "%.2f", v)
+    if s.hasSuffix("0") { s.removeLast() }
+    return s + "×"
+}
+
 // MARK: Panel
 
-/// Borderless, non-activating panel. A click on the collapsed orb (mouse up without a drag) calls `onOrbClick`.
-final class OrbPanel: NSPanel {
-    var onOrbClick: (() -> Void)?
-    private var downOrigin: NSPoint?
-
+final class ControlBarPanel: NSPanel {
     init(size: NSSize) {
         super.init(contentRect: NSRect(origin: .zero, size: size),
                    styleMask: [.nonactivatingPanel, .borderless, .fullSizeContentView],
@@ -28,19 +37,186 @@ final class OrbPanel: NSPanel {
         becomesKeyOnlyIfNeeded = true
         backgroundColor = .clear
         isOpaque = false
-        hasShadow = false                 // the orb draws its own soft shadow
+        hasShadow = true
         isReleasedWhenClosed = false
     }
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
+}
 
-    override func sendEvent(_ e: NSEvent) {
-        if e.type == .leftMouseDown { downOrigin = frame.origin }
-        super.sendEvent(e)
-        if e.type == .leftMouseUp, let o = downOrigin {
-            downOrigin = nil
-            if abs(frame.origin.x - o.x) < 2, abs(frame.origin.y - o.y) < 2 { onOrbClick?() }
+// MARK: Model
+
+final class ControlBarModel: ObservableObject {
+    @Published var expanded = false
+    @Published var chipHover = false
+    @Published var showVoices = false { didSet { if !showVoices { scheduleCollapse() } } }
+    private var work: DispatchWorkItem?
+
+    func hover(_ h: Bool) {
+        work?.cancel()
+        if h { expanded = true } else { scheduleCollapse() }
+    }
+
+    func scheduleCollapse() {
+        work?.cancel()
+        let w = DispatchWorkItem { [weak self] in
+            guard let self, !self.showVoices else { return }
+            self.expanded = false
         }
+        work = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: w)
+    }
+}
+
+// MARK: Views
+
+private struct VoiceListView: View {
+    @ObservedObject var speaker: Speaker
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 2) {
+                ForEach(speaker.voiceGroups) { g in
+                    Text(g.title).font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(.top, 6)
+                    ForEach(g.voices) { v in
+                        Button { speaker.voiceID = v.id } label: {
+                            HStack {
+                                Text(v.name)
+                                Text(v.quality).foregroundStyle(.secondary)
+                                Spacer()
+                                if v.id == speaker.voiceID { Image(systemName: "checkmark") }
+                            }
+                            .font(.callout).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .padding(10)
+        }
+        .frame(width: 260, height: 300)
+    }
+}
+
+struct ControlBarView: View {
+    @ObservedObject var speaker: Speaker
+    @ObservedObject var model: ControlBarModel
+    @ObservedObject var reader: Reader = .shared
+    var onClose: () -> Void = {}
+    var solidBackdrop = false      // offscreen rendering cannot draw NSVisualEffectView
+
+    private var playing: Bool { speaker.isSpeaking && !speaker.isPaused }
+    private var caption: String {
+        if let n = speaker.notice { return n }
+        if let m = speaker.statusMessage, !speaker.isSpeaking { return m }
+        return speaker.currentSentence.isEmpty ? "Nothing to read" : speaker.currentSentence
+    }
+    /// Sentence caption with the spoken word in accent color; long sentences show a window of text around the word.
+    private var captionText: Text {
+        let s = speaker.currentSentence
+        guard speaker.notice == nil, speaker.statusMessage == nil || speaker.isSpeaking, !s.isEmpty else { return Text(caption) }
+        return Text(Self.attributedCaption(s, word: speaker.currentWordRange))
+    }
+
+    static func attributedCaption(_ s: String, word: NSRange?, maxChars: Int = 44) -> AttributedString {
+        let ns = s as NSString
+        var text = s, w = word
+        if ns.length > maxChars, let wr = word, wr.location + wr.length <= ns.length {
+            var start = max(0, wr.location - 22)
+            if start > 0 {   // begin at a word boundary
+                let sp = ns.range(of: " ", range: NSRange(location: start, length: wr.location - start))
+                if sp.location != NSNotFound { start = sp.location + 1 }
+            }
+            let end = min(ns.length, wr.location + wr.length + 14)
+            let tail = end < ns.length ? "…" : ""
+            text = (start > 0 ? "…" : "") + ns.substring(with: NSRange(location: start, length: end - start)) + tail
+            w = NSRange(location: wr.location - start + (start > 0 ? 1 : 0), length: wr.length)
+        }
+        var a = AttributedString(text)
+        if let w, let r = Range(w, in: text) {
+            let n1 = text.distance(from: text.startIndex, to: r.lowerBound), n2 = text.distance(from: text.startIndex, to: r.upperBound)
+            let lo = a.index(a.startIndex, offsetByCharacters: n1), hi = a.index(a.startIndex, offsetByCharacters: n2)
+            a[lo..<hi].foregroundColor = .accentColor
+            a[lo..<hi].font = .system(size: 12, weight: .semibold)
+        }
+        return a
+    }
+
+    private var progress: Double {
+        speaker.sentenceCount > 0 ? Double(speaker.currentIndex + 1) / Double(speaker.sentenceCount) : 0
+    }
+
+    var body: some View {
+        HStack(spacing: 2) {
+            Button { speaker.previousParagraph() } label: { Image(systemName: "backward.fill") }
+                .help("Previous paragraph")
+            Button { speaker.togglePlayPause() } label: {
+                Image(systemName: playing ? "pause.fill" : "play.fill")
+                    .contentTransition(.symbolEffect(.replace))
+            }
+            Button { speaker.nextParagraph() } label: { Image(systemName: "forward.fill") }
+                .help("Next paragraph")
+
+            if model.expanded {
+            ZStack(alignment: .leading) {
+                captionText
+                    .id(speaker.currentIndex)
+                    .transition(.opacity)
+                    .foregroundStyle(speaker.notice == nil && speaker.statusMessage == nil ? Color.secondary : Color.primary)
+            }
+            .font(.system(size: 12))
+            .lineLimit(1).truncationMode(.tail)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 8)
+            .animation(barAnimation(), value: speaker.currentIndex)
+            .transition(.opacity)
+                Button {
+                    speaker.speed = speedPresets.first { $0 > speaker.speed + 0.001 } ?? speedPresets[0]
+                } label: {
+                    Text(speedLabel(speaker.speed)).font(.system(size: 12, weight: .medium)).monospacedDigit()
+                        .frame(width: 48, height: 24)
+                        .background(Capsule().fill(Color.primary.opacity(model.chipHover ? 0.16 : 0.08)))
+                }
+                .buttonStyle(.plain)
+                .onHover { model.chipHover = $0 }
+                .help("Click to cycle speed; scroll to fine-tune")
+                .transition(.opacity)
+
+                if reader.isBookLike { PageTurnToggle(reader: reader).transition(.opacity) }
+
+                Button { model.showVoices.toggle() } label: { Image(systemName: "person.wave.2") }
+                    .popover(isPresented: $model.showVoices, arrowEdge: .bottom) { VoiceListView(speaker: speaker) }
+                    .help("Voice")
+                    .transition(.opacity)
+
+                Button(action: onClose) { Image(systemName: "xmark") }
+                    .help("Close")
+                    .transition(.opacity)
+            }
+        }
+        .buttonStyle(BarButtonStyle())
+        .padding(.horizontal, 10)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background { if solidBackdrop { Color(nsColor: .windowBackgroundColor) } else { BarVisualEffect() } }
+        .overlay(alignment: .bottom) { progressBar }
+        .clipShape(Capsule())
+        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.15), lineWidth: 0.5))
+        .onHover { model.hover($0) }
+        .animation(barAnimation(), value: model.expanded)
+        .animation(barAnimation(), value: playing)
+        .animation(barAnimation(), value: reader.isBookLike)
+    }
+
+    private var progressBar: some View {
+        GeometryReader { g in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.primary.opacity(0.1))
+                Capsule().fill(Color.primary.opacity(0.45)).frame(width: g.size.width * progress)
+            }
+        }
+        .frame(height: 2)
+        .padding(.horizontal, model.expanded ? 22 : 18)
+        .padding(.bottom, 3)
+        .opacity(model.expanded ? 1 : 0.8)
     }
 }
 
@@ -48,152 +224,123 @@ final class OrbPanel: NSPanel {
 
 final class ControlBarController: ObservableObject {
     static let shared = ControlBarController()
-    static let centerKey = "orbCenter"
-    static let enabledKey = "showOrb"          // new key: the old "showFloatingBar" (default off) is not carried over
-    private let orbSize = OrbView.size
-    private let inset: CGFloat = 8, snap: CGFloat = 24
+    static let originKey = "controlBarOrigin"
+    static let height: CGFloat = 46
+    static let collapsedWidth: CGFloat = 124
+    static let expandedWidth: CGFloat = 492
+    static let enabledKey = "showFloatingBar"
 
-    /// "Show orb" (gear menu). On by default. Persisted.
+    /// "Show floating bar" (gear menu). Off by default: the menu bar popover is the only UI. Persisted.
     var enabled: Bool {
-        get { UserDefaults.standard.object(forKey: Self.enabledKey) as? Bool ?? true }
+        get { UserDefaults.standard.bool(forKey: Self.enabledKey) }
         set {
             UserDefaults.standard.set(newValue, forKey: Self.enabledKey)
             objectWillChange.send()
-            if !newValue { hide() } else { syncVisibility() }
+            if !newValue { hide() } else if let s = speaker, s.isSpeaking || s.isPaused { show() }
         }
     }
 
     @Published private(set) var isVisible = false
-    let model = OrbModel()
-    private var panel: OrbPanel?
+    let model = ControlBarModel()
+    private var panel: ControlBarPanel?
     private var speaker: Speaker?
     private var bag = Set<AnyCancellable>()
-    private var monitors: [Any] = []
-    private var collapseWork: DispatchWorkItem?
     private var moveWork: DispatchWorkItem?
-    private var forced = false
-    private var loaded: Bool { speaker.map { $0.isSpeaking || $0.isPaused } ?? false }
+    private var ignoreMovesUntil = Date.distantPast
+    private var monitors: [Any] = []
 
     func attach(speaker: Speaker) {
         self.speaker = speaker
-        speaker.$isSpeaking.combineLatest(speaker.$isPaused)
-            .map { $0 || $1 }.removeDuplicates()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.syncVisibility() }.store(in: &bag)
+        speaker.$isSpeaking.removeDuplicates().filter { $0 }.sink { [weak self] _ in self?.show() }.store(in: &bag)
+        model.$expanded.dropFirst().removeDuplicates().sink { [weak self] e in
+            DispatchQueue.main.async { self?.resize(expanded: e) }
+        }.store(in: &bag)
         installMonitors()
-    }
-
-    private func syncVisibility() {
-        if loaded { show() } else if !forced { hide() }
     }
 
     func toggle() { isVisible ? hide() : show(force: true) }
 
-    /// Shown automatically while something is loaded and "Show orb" is on; `force` is for the debug flags.
+    /// `force` is for the debug flags; normal auto-show (reading started) happens only when "Show floating bar" is on.
     func show(force: Bool = false) {
-        if force { forced = true }
-        guard force || (enabled && loaded), !isVisible, !SelfTest.shared.active, let speaker else { return }   // --selftest-pages runs without UI
+        guard force || enabled, !isVisible, !SelfTest.shared.active, let speaker else { return }   // --selftest-pages runs without UI (nothing to click by accident)
         if panel == nil { buildPanel(speaker) }
         guard let panel else { return }
         isVisible = true
-        model.expanded = false
-        panel.setFrame(panelFrame(orb: initialOrbFrame()), display: true)
+        model.showVoices = false
+        model.expanded = true
+        model.scheduleCollapse()
+        panel.setFrame(frame(expanded: true), display: true)
         panel.orderFrontRegardless()
-        panel.ignoresMouseEvents = false
         let args = CommandLine.arguments
-        if args.contains("--show-bar") || args.contains("--debug-speak") || args.contains("--debug-orb") {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self, weak panel] in
-                guard let self, let panel else { return }
-                barLog("orb: windowNumber=\(panel.windowNumber) key=\(panel.isKeyWindow) appActive=\(NSApp.isActive) visible=\(panel.isVisible) frame=\(NSStringFromRect(panel.frame)) orb=\(NSStringFromRect(self.orbFrame()))")
-            }
-            if args.contains("--debug-orb") {   // simulate hover: expand at 3 s, leave at 6 s (collapse 1.5 s later)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in barLog("orb: debug hover in"); self?.setHover(true) }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in barLog("orb: debug hover out"); self?.setHover(false) }
+        if args.contains("--show-bar") || args.contains("--debug-speak") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak panel] in
+                guard let panel else { return }
+                barLog("controlbar: windowNumber=\(panel.windowNumber) isKeyWindow=\(panel.isKeyWindow) appActive=\(NSApp.isActive) visible=\(panel.isVisible) frame=\(NSStringFromRect(panel.frame))")
             }
         }
     }
 
     func hide() {
-        collapseWork?.cancel()
-        model.expanded = false
         panel?.orderOut(nil)
         isVisible = false
     }
 
-    /// Stop: a full stop, not a pause, so the popover goes back to "Start reading".
+    /// Close (xmark): a full stop, not a pause, so the popover goes back to "Start reading".
     func close() {
-        forced = false
         Reader.shared.stopAll()
         hide()
     }
 
     private func buildPanel(_ speaker: Speaker) {
-        let p = OrbPanel(size: OrbView.panelSize)
-        let host = NSHostingView(rootView: OrbView(speaker: speaker, model: model))
+        let p = ControlBarPanel(size: NSSize(width: Self.collapsedWidth, height: Self.height))
+        let host = NSHostingView(rootView: ControlBarView(speaker: speaker, model: model, onClose: { [weak self] in self?.close() }))
         host.sizingOptions = []
         p.contentView = host
-        p.onOrbClick = { [weak self] in
-            guard let self, !self.model.expanded else { return }
-            self.speaker?.togglePlayPause()
-        }
         panel = p
         NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: p, queue: .main) { [weak self] _ in
             self?.panelMoved()
         }
     }
 
-    // MARK: Geometry (the panel is always expanded-size; the orb sits at its leading or trailing end)
+    // MARK: Geometry
 
-    private var margin: CGFloat { OrbView.margin }
-
-    private func orbFrame() -> NSRect {
-        guard let panel else { return .zero }
-        let f = panel.frame
-        let x = model.anchorTrailing ? f.maxX - margin - orbSize : f.minX + margin
-        return NSRect(x: x, y: f.minY + margin, width: orbSize, height: orbSize)
+    private var savedCenter: NSPoint? {
+        guard let s = UserDefaults.standard.string(forKey: Self.originKey) else { return nil }
+        let pt = NSPointFromString(s)
+        return NSScreen.screens.contains { $0.frame.contains(pt) } ? pt : nil
     }
 
-    private func shapeRect() -> NSRect {
-        let o = orbFrame()
-        guard model.expanded else { return o }
-        let w = OrbView.expandedWidth
-        return NSRect(x: model.anchorTrailing ? o.maxX - w : o.minX, y: o.minY, width: w, height: orbSize)
+    private func frame(expanded: Bool) -> NSRect {
+        let w = expanded ? Self.expandedWidth : Self.collapsedWidth
+        let vf = (NSScreen.main ?? NSScreen.screens[0]).visibleFrame
+        let c = savedCenter ?? NSPoint(x: vf.midX, y: vf.minY + 24)
+        return clamped(NSRect(x: c.x - w / 2, y: c.y, width: w, height: Self.height))
     }
 
-    private func panelFrame(orb o: NSRect) -> NSRect {
-        let vf = screen(containing: o).visibleFrame
-        model.anchorTrailing = o.midX > vf.midX             // expand inward
-        let size = OrbView.panelSize
-        let x = model.anchorTrailing ? o.maxX + margin - size.width : o.minX - margin
-        return NSRect(x: x, y: o.minY - margin, width: size.width, height: size.height)
-    }
-
-    private func screen(containing r: NSRect) -> NSScreen {
-        NSScreen.screens.first { $0.frame.intersects(r) } ?? NSScreen.main ?? NSScreen.screens[0]
-    }
-
-    private func initialOrbFrame() -> NSRect {
-        if let s = UserDefaults.standard.string(forKey: Self.centerKey) {
-            let c = NSPointFromString(s)
-            if NSScreen.screens.contains(where: { $0.frame.contains(c) }) {
-                return clampedOrb(NSRect(x: c.x - orbSize / 2, y: c.y - orbSize / 2, width: orbSize, height: orbSize))
-            }
-        }
-        let vf = (NSScreen.main ?? NSScreen.screens[0]).visibleFrame     // default: bottom-right
-        return NSRect(x: vf.maxX - inset - orbSize, y: vf.minY + inset, width: orbSize, height: orbSize)
-    }
-
-    private func clampedOrb(_ r: NSRect) -> NSRect {
-        let vf = screen(containing: r).visibleFrame
+    private func clamped(_ r: NSRect) -> NSRect {
+        let screen = NSScreen.screens.first { $0.frame.intersects(r) } ?? NSScreen.main ?? NSScreen.screens[0]
+        let vf = screen.visibleFrame
         var o = r
         o.origin.x = min(max(o.origin.x, vf.minX), vf.maxX - o.width)
         o.origin.y = min(max(o.origin.y, vf.minY), vf.maxY - o.height)
         return o
     }
 
-    // MARK: Drag, snap, persist
+    private func resize(expanded: Bool) {
+        guard let panel, isVisible else { return }
+        let f = panel.frame
+        let w = expanded ? Self.expandedWidth : Self.collapsedWidth
+        let vf = (panel.screen ?? NSScreen.main ?? NSScreen.screens[0]).visibleFrame
+        var x = f.midX - w / 2                                   // anchor center...
+        if abs(f.minX - vf.minX) < 12 { x = f.minX }             // ...or the snapped edge
+        else if abs(vf.maxX - f.maxX) < 12 { x = f.maxX - w }
+        let target = clamped(NSRect(x: x, y: f.minY, width: w, height: Self.height))
+        ignoreMovesUntil = Date().addingTimeInterval(0.5)
+        panel.setFrame(target, display: true, animate: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+    }
 
     private func panelMoved() {
+        guard Date() > ignoreMovesUntil else { return }
         moveWork?.cancel()
         let w = DispatchWorkItem { [weak self] in self?.dragEnded() }
         moveWork = w
@@ -203,46 +350,44 @@ final class ControlBarController: ObservableObject {
     private func dragEnded() {
         guard let panel else { return }
         if NSEvent.pressedMouseButtons != 0 { panelMoved(); return }   // still dragging
-        var o = orbFrame()
-        let vf = screen(containing: o).visibleFrame
-        if abs(o.minX - vf.minX) < snap { o.origin.x = vf.minX + inset }
-        else if abs(vf.maxX - o.maxX) < snap { o.origin.x = vf.maxX - inset - orbSize }
-        if abs(o.minY - vf.minY) < snap { o.origin.y = vf.minY + inset }
-        else if abs(vf.maxY - o.maxY) < snap { o.origin.y = vf.maxY - inset - orbSize }
-        o = clampedOrb(o)
-        let target = panelFrame(orb: o)              // may flip the expand side without moving the orb
-        if target != panel.frame { panel.setFrame(target, display: true, animate: false) }
-        UserDefaults.standard.set(NSStringFromPoint(NSPoint(x: o.midX, y: o.midY)), forKey: Self.centerKey)
-    }
-
-    // MARK: Hover (pointer tracking so transparent margins stay click-through)
-
-    private func setHover(_ inside: Bool) {
-        collapseWork?.cancel()
-        if inside {
-            if !model.expanded { model.expanded = true }
-        } else if model.expanded {
-            let w = DispatchWorkItem { [weak self] in self?.model.expanded = false }
-            collapseWork = w
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: w)
+        let vf = (panel.screen ?? NSScreen.main ?? NSScreen.screens[0]).visibleFrame
+        var f = panel.frame
+        let inset: CGFloat = 8, threshold: CGFloat = 24
+        if abs(f.minX - vf.minX) < threshold { f.origin.x = vf.minX + inset }
+        else if abs(vf.maxX - f.maxX) < threshold { f.origin.x = vf.maxX - f.width - inset }
+        if abs(f.minY - vf.minY) < threshold { f.origin.y = vf.minY + inset }
+        else if abs(vf.maxY - f.maxY) < threshold { f.origin.y = vf.maxY - f.height - inset }
+        if f != panel.frame {
+            ignoreMovesUntil = Date().addingTimeInterval(0.5)
+            panel.setFrame(f, display: true, animate: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
         }
+        UserDefaults.standard.set(NSStringFromPoint(NSPoint(x: f.midX, y: f.minY)), forKey: Self.originKey)
     }
 
-    private func pointerMoved() {
-        guard isVisible, let panel else { return }
-        let p = NSEvent.mouseLocation
-        let r = shapeRect()
-        let inside = NSBezierPath(roundedRect: r, xRadius: r.height / 2, yRadius: r.height / 2).contains(p)
-        if NSEvent.pressedMouseButtons == 0 || inside { panel.ignoresMouseEvents = !inside }
-        let wasInside = collapseWork == nil
-        if inside { setHover(true) } else if model.expanded && (wasInside || collapseWork?.isCancelled == true) { setHover(false) }
-    }
+    // MARK: Keyboard and scroll (only while our app is active / pointer over the speed chip)
 
     private func installMonitors() {
         guard monitors.isEmpty else { return }
-        let types: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged]
-        if let m = NSEvent.addGlobalMonitorForEvents(matching: types, handler: { [weak self] _ in self?.pointerMoved() }) { monitors.append(m) }
-        if let m = NSEvent.addLocalMonitorForEvents(matching: types, handler: { [weak self] e in self?.pointerMoved(); return e }) { monitors.append(m) }
+        monitors.append(NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            guard let self, let speaker = self.speaker, self.isVisible, NSApp.isActive,
+                  e.modifierFlags.intersection([.command, .control, .option]).isEmpty,
+                  !(NSApp.keyWindow?.firstResponder is NSText) else { return e }
+            switch e.keyCode {
+            case 49: speaker.togglePlayPause()
+            case 123: speaker.previousParagraph()
+            case 124: speaker.nextParagraph()
+            case 126: speaker.speed = min(2.5, speaker.speed + 0.25)
+            case 125: speaker.speed = max(0.5, speaker.speed - 0.25)
+            default: return e
+            }
+            return nil
+        } as Any)
+        monitors.append(NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] e in
+            guard let self, let speaker = self.speaker, self.model.chipHover else { return e }
+            let d = e.hasPreciseScrollingDeltas ? e.scrollingDeltaY * 0.004 : e.scrollingDeltaY * 0.05
+            speaker.speed = (min(2.5, max(0.5, speaker.speed + d)) * 100).rounded() / 100
+            return nil
+        } as Any)
     }
 }
 
@@ -250,32 +395,25 @@ final class ControlBarController: ObservableObject {
 
 @MainActor
 func renderControlBar(path: String, speaker: Speaker) {
-    speaker.forward(); speaker.forward()
-    func render(_ scheme: ColorScheme, expanded: Bool, trailing: Bool = false, to file: String) {
-        let model = OrbModel()
+    speaker.forward(); speaker.forward(); speaker.pause()
+    func render(_ scheme: ColorScheme, expanded: Bool, to file: String) {
+        let model = ControlBarModel()
         model.expanded = expanded
-        model.anchorTrailing = trailing
-        let view = OrbView(speaker: speaker, model: model, solidBackdrop: true)
-            .padding(10)
+        let w = expanded ? ControlBarController.expandedWidth : ControlBarController.collapsedWidth
+        let view = ControlBarView(speaker: speaker, model: model, solidBackdrop: true)
+            .frame(width: w, height: ControlBarController.height)
+            .padding(20)
             .background(scheme == .dark ? Color(white: 0.3) : Color(white: 0.8))
             .environment(\.colorScheme, scheme)
         let r = ImageRenderer(content: view)
-        r.scale = 4
+        r.scale = 2
         if let img = r.nsImage, let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
            let png = rep.representation(using: .png, properties: [:]) {
             try? png.write(to: URL(fileURLWithPath: file))
         }
     }
-    for playing in [true, false] {
-        if playing { speaker.play() } else { speaker.pause() }
-        let tag = playing ? "" : "-paused"
-        render(.light, expanded: true, to: path + "-light" + tag + ".png")
-        render(.dark, expanded: true, to: path + "-dark" + tag + ".png")
-        render(.light, expanded: false, to: path + "-light-min" + tag + ".png")
-        render(.dark, expanded: false, to: path + "-dark-min" + tag + ".png")
-    }
-    ClickJump.shared.mode = true
-    render(.light, expanded: true, to: path + "-light-jumpon.png")
-    render(.light, expanded: false, to: path + "-light-min-jumpon.png")
-    render(.dark, expanded: false, to: path + "-dark-min-jumpon.png")
+    render(.light, expanded: true, to: path + "-light.png")
+    render(.dark, expanded: true, to: path + "-dark.png")
+    render(.light, expanded: false, to: path + "-light-min.png")
+    render(.dark, expanded: false, to: path + "-dark-min.png")
 }
