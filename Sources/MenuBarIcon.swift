@@ -97,13 +97,22 @@ func renderMenuBarIcons(prefix: String) {
     }
 }
 
-/// Owns the menu bar status item and its popover directly (instead of SwiftUI's MenuBarExtra), so the open/closed state
-/// is always known and a click on the icon always toggles it.
-final class StatusController: NSObject, NSPopoverDelegate {
+/// A non-activating floating panel: it can become key (for its controls) without activating the app, so the menu bar stays as is.
+final class MenuPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+/// Owns the menu bar status item and its floating panel directly (instead of SwiftUI's MenuBarExtra), so the open/closed state
+/// is always known and a click on the icon always toggles it. The panel never activates the app (like a menu bar "floating chat").
+final class StatusController: NSObject {
     static let shared = StatusController()
     var speaker: Speaker?
     private var item: NSStatusItem?
-    private let popover = NSPopover()
+    private var panel: MenuPanel?
+    private var host: NSHostingController<PopoverView>?
+    private var sizeObs: NSKeyValueObservation?
+    private var isShown: Bool { panel?.isVisible ?? false }
     private var bag = Set<AnyCancellable>()
     private var outsideClickMonitor: Any?
     private var localEventMonitor: Any?
@@ -120,12 +129,9 @@ final class StatusController: NSObject, NSPopoverDelegate {
         item = it
         appLog("status item: installed after application launch (pid=\(getpid()))")
         MenuBarIcon.shared.$image.receive(on: DispatchQueue.main).sink { [weak it] in it?.button?.image = $0 }.store(in: &bag)
-        let host = NSHostingController(rootView: PopoverView(speaker: speaker))
-        host.sizingOptions = .preferredContentSize
-        popover.contentViewController = host
-        popover.behavior = .applicationDefined
-        popover.animates = false
-        popover.delegate = self
+        let h = NSHostingController(rootView: PopoverView(speaker: speaker))
+        h.sizingOptions = .preferredContentSize
+        host = h
         if CommandLine.arguments.contains("--debug-status-events") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
                 if let b = it.button, let w = b.window {
@@ -138,9 +144,9 @@ final class StatusController: NSObject, NSPopoverDelegate {
         if let i = a.firstIndex(of: "--debug-mouse-status"), i + 1 < a.count {
             for t in a[i + 1].split(separator: ",").compactMap({ Double($0) }) {
                 DispatchQueue.main.asyncAfter(deadline: .now() + t) { [weak self] in
-                    let before = self?.popover.isShown ?? false
+                    let before = self?.isShown ?? false
                     self?.syntheticClick()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { appLog("debug-mouse-status: shown \(before) -> \(self?.popover.isShown ?? false)") }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { appLog("debug-mouse-status: shown \(before) -> \(self?.isShown ?? false)") }
                 }
             }
         }
@@ -148,7 +154,7 @@ final class StatusController: NSObject, NSPopoverDelegate {
             for t in a[i + 1].split(separator: ",").compactMap({ Double($0) }) {
                 DispatchQueue.main.asyncAfter(deadline: .now() + t) { [weak self] in
                     self?.item?.button?.performClick(nil)
-                    appLog("debug-status-click: shown=\(self?.popover.isShown ?? false)")
+                    appLog("debug-status-click: shown=\(self?.isShown ?? false)")
                 }
             }
         }
@@ -166,31 +172,76 @@ final class StatusController: NSObject, NSPopoverDelegate {
     }
 
     @objc private func toggle() {
-        appLog("status item: clicked (shown=\(popover.isShown))")
-        if popover.isShown { close() } else { open() }
+        appLog("status item: clicked (shown=\(isShown))")
+        if isShown { close() } else { open() }
+    }
+
+    private func makePanel(_ h: NSHostingController<PopoverView>) -> MenuPanel {
+        let p = MenuPanel(contentRect: NSRect(x: 0, y: 0, width: 300, height: 300),
+                          styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+        p.level = .popUpMenu
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = true
+        p.hidesOnDeactivate = false
+        p.becomesKeyOnlyIfNeeded = true
+        p.isReleasedWhenClosed = false
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        let fx = NSVisualEffectView()
+        fx.material = .popover
+        fx.blendingMode = .behindWindow
+        fx.state = .active
+        fx.wantsLayer = true
+        fx.layer?.cornerRadius = 12
+        fx.layer?.cornerCurve = .continuous
+        fx.layer?.masksToBounds = true
+        fx.layer?.borderWidth = 0.5
+        fx.layer?.borderColor = NSColor.separatorColor.cgColor
+        h.view.translatesAutoresizingMaskIntoConstraints = false
+        fx.addSubview(h.view)
+        NSLayoutConstraint.activate([
+            h.view.leadingAnchor.constraint(equalTo: fx.leadingAnchor), h.view.trailingAnchor.constraint(equalTo: fx.trailingAnchor),
+            h.view.topAnchor.constraint(equalTo: fx.topAnchor), h.view.bottomAnchor.constraint(equalTo: fx.bottomAnchor)])
+        p.contentView = fx
+        sizeObs = h.observe(\.preferredContentSize) { [weak self] _, _ in DispatchQueue.main.async { self?.reposition() } }
+        return p
+    }
+
+    /// Sizes the panel to its content and places it just below the icon, kept fully on the icon's screen.
+    private func reposition() {
+        guard let p = panel, let h = host, let bw = item?.button?.window else { return }
+        let size = h.view.fittingSize
+        guard size.width > 0, size.height > 0 else { return }
+        let icon = bw.frame
+        let screen = bw.screen ?? NSScreen.main
+        let vis = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let gap: CGFloat = 6, margin: CGFloat = 8
+        var x = icon.midX - size.width / 2
+        x = min(max(x, vis.minX + margin), vis.maxX - size.width - margin)
+        let y = max(vis.minY + margin, min(icon.minY - gap - size.height, vis.maxY - size.height))
+        p.setFrame(NSRect(x: x, y: y, width: size.width, height: min(size.height, vis.height - margin)), display: true)
     }
 
     func open() {
-        guard let b = item?.button else { return }
-        NSApp.activate(ignoringOtherApps: true)
-        popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
-        popover.contentViewController?.view.window?.makeKey()
+        guard item?.button != nil, let h = host else { return }
+        if panel == nil { panel = makePanel(h) }
+        h.view.layoutSubtreeIfNeeded()
+        reposition()
+        panel?.orderFrontRegardless()
         monitorDismissal()
-        appLog("status item: popover opened")
+        appLog("status item: panel opened (appActive=\(NSApp.isActive) frontmost=\(NSWorkspace.shared.frontmostApplication?.localizedName ?? "nil") frame=\(panel?.frame ?? .zero))")
     }
 
     func close() {
         stopMonitoringDismissal()
-        if popover.isShown { popover.performClose(nil) }
-    }
-
-    func popoverDidClose(_ notification: Notification) {
-        stopMonitoringDismissal()
+        panel?.orderOut(nil)
     }
 
     private func monitorDismissal() {
         stopMonitoringDismissal()
-        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+        // The panel does not activate the app, so Esc usually arrives as a key event for another app (needs Accessibility permission).
+        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] e in
+            if e.type == .keyDown && e.keyCode != 53 { return }
             self?.close()
         }
         localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
@@ -198,7 +249,7 @@ final class StatusController: NSObject, NSPopoverDelegate {
             if event.type == .keyDown {
                 if event.keyCode == 53 { self.close(); return nil }
             } else if event.window !== self.item?.button?.window,
-                      event.window !== self.popover.contentViewController?.view.window,
+                      event.window !== self.panel,
                       (event.window?.level.rawValue ?? 0) < NSWindow.Level.popUpMenu.rawValue {
                 self.close()
             }
