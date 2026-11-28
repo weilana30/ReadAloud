@@ -5,7 +5,7 @@ A native macOS menu bar app that reads any window aloud: a paper in Safari or Pr
 - **Start reading** from the menu bar, pick a window, and it works out whether to use the app's own text (Accessibility) or read the screen with OCR (Kindle, image PDFs).
 - **Natural on-device voices**: Kokoro-82M, Qwen3-TTS 0.6B and Phonon 31M, plus Apple's built-in voices as a fallback.
 - **Hands-free**: turns the page after the last word, follows you when you scroll or turn pages yourself, and remembers your place in each document.
-- **Everything in the menu bar popover**: current sentence (spoken word highlighted), progress, previous/next paragraph, play/pause, Stop, voice, speed, a page-turn toggle for books and web pages, and a Click-to-jump toggle. The menu bar icon pulses while reading. An optional floating control bar (off by default) is under the gear menu: **Show floating bar**.
+- **Everything in the menu bar popover**: current sentence (spoken word highlighted), progress, previous/next paragraph, play/pause, Stop, voice, speed, a page-turn toggle for books and web pages, and a Click-to-jump toggle. The menu bar icon pulses while reading. A tiny floating orb (on by default; gear menu → **Show orb**) shows a live waveform while something is loaded and expands on hover into back, play/pause, forward and a click-to-jump toggle.
 - **⌥-click** any word to continue from there (or turn on **Click to jump** and plain-click). **⌥⎋** reads the current selection.
 
 Built with Swift, SwiftUI and AppKit, using ScreenCaptureKit and Vision for OCR. It builds with the Command Line Tools alone; Xcode isn't needed.
@@ -52,9 +52,9 @@ With ad-hoc signing, macOS treats every rebuild as a new app and forgets the per
 | Next / previous paragraph | **⌃⌥→ / ⌃⌥←** anywhere, or the popover buttons (tap back twice for the previous paragraph) |
 | Jump to a word | **⌥-click** it in the window being read, or toggle **Click to jump** (cursor icon in the popover) and plain-click; the click is not passed to the app. The mode turns off when reading stops |
 | Stop | **Stop** button in the popover (full reset) |
-| Speed | Slider in the popover (or the speed chip on the optional floating bar) |
+| Speed | Slider in the popover |
 | Auto page turns | 📖 toggle in the popover (books and web pages) |
-| Floating bar | Gear menu → **Show floating bar** (off by default) |
+| Floating orb | Gear menu → **Show orb** (on by default); hover to expand, click to play/pause, drag to move |
 
 ## How it works
 
