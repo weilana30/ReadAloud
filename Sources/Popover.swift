@@ -197,7 +197,7 @@ struct PopoverView: View {
     private func start() {
         // Close the popover first so the window picker (and the target window) are not covered by it.
         appLog("start reading: button clicked")
-        NSApp.keyWindow?.orderOut(nil)
+        StatusController.shared.close()
         speaker.warmUp()      // load the selected MLX/Kokoro engine while the window picker is open
         Reader.shared.readWindowPicker()
     }

@@ -75,11 +75,6 @@ final class MenuBarIcon: ObservableObject {
     }
 }
 
-struct MenuBarLabel: View {
-    @ObservedObject private var icon = MenuBarIcon.shared
-    var body: some View { Image(nsImage: icon.image) }
-}
-
 /// Debug (--render-icon <prefix>): writes every glyph state, enlarged on white, to PNGs.
 func renderMenuBarIcons(prefix: String) {
     let states: [(String, NSImage)] =
@@ -100,4 +95,75 @@ func renderMenuBarIcons(prefix: String) {
     if let tiff = out.tiffRepresentation, let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
         try? png.write(to: URL(fileURLWithPath: prefix + "-icons.png"))
     }
+}
+
+/// Owns the menu bar status item and its popover directly (instead of SwiftUI's MenuBarExtra), so the open/closed state
+/// is always known and a click on the icon always toggles it.
+final class StatusController: NSObject, NSPopoverDelegate {
+    static let shared = StatusController()
+    var speaker: Speaker?
+    private var item: NSStatusItem?
+    private let popover = NSPopover()
+    private var bag = Set<AnyCancellable>()
+
+    func install() {
+        guard item == nil, let speaker else { return }
+        let it = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        it.button?.image = MenuBarIcon.shared.image
+        it.button?.target = self
+        it.button?.action = #selector(toggle)
+        item = it
+        MenuBarIcon.shared.$image.receive(on: DispatchQueue.main).sink { [weak it] in it?.button?.image = $0 }.store(in: &bag)
+        let host = NSHostingController(rootView: PopoverView(speaker: speaker))
+        host.sizingOptions = .preferredContentSize
+        popover.contentViewController = host
+        popover.behavior = .transient
+        popover.animates = false
+        popover.delegate = self
+        // Debug: --debug-status-click "t1,t2,..." calls the status button's performClick at those seconds (no real mouse).
+        let a = CommandLine.arguments
+        if let i = a.firstIndex(of: "--debug-mouse-status"), i + 1 < a.count {
+            for t in a[i + 1].split(separator: ",").compactMap({ Double($0) }) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + t) { [weak self] in
+                    let before = self?.popover.isShown ?? false
+                    self?.syntheticClick()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { appLog("debug-mouse-status: shown \(before) -> \(self?.popover.isShown ?? false)") }
+                }
+            }
+        }
+        if let i = a.firstIndex(of: "--debug-status-click"), i + 1 < a.count {
+            for t in a[i + 1].split(separator: ",").compactMap({ Double($0) }) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + t) { [weak self] in
+                    self?.item?.button?.performClick(nil)
+                    appLog("debug-status-click: shown=\(self?.popover.isShown ?? false)")
+                }
+            }
+        }
+    }
+
+    /// Debug: posts a real (synthetic) mouse click at the centre of the status item, retrying if the pointer was moved by the user.
+    func syntheticClick() {
+        guard let w = item?.button?.window, let h = NSScreen.screens.first?.frame.height else { return }
+        let p = CGPoint(x: w.frame.midX, y: h - w.frame.midY)
+        CGWarpMouseCursorPosition(p)
+        for t in [CGEventType.mouseMoved, .leftMouseDown, .leftMouseUp] {
+            CGEvent(mouseEventSource: nil, mouseType: t, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
+            usleep(40_000)
+        }
+    }
+
+    @objc private func toggle() {
+        appLog("status item: clicked (shown=\(popover.isShown))")
+        if popover.isShown { close() } else { open() }
+    }
+
+    func open() {
+        guard let b = item?.button else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
+        popover.contentViewController?.view.window?.makeKey()
+        appLog("status item: popover opened")
+    }
+
+    func close() { if popover.isShown { popover.performClose(nil) } }
 }

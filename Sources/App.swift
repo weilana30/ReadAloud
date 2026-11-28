@@ -21,13 +21,15 @@ struct ReadAloudApp: App {
         let s = Speaker()
         _speaker = StateObject(wrappedValue: s)
         let args = CommandLine.arguments
-        ControlBarController.shared.attach(speaker: s)
-        ClickJump.shared.attach(speaker: s)
+        StatusController.shared.speaker = s
+        DispatchQueue.main.async { StatusController.shared.install() }
+        if !args.contains("--skip-cb") { ControlBarController.shared.attach(speaker: s) }
+        if !args.contains("--skip-cj") { ClickJump.shared.attach(speaker: s) }
         MenuBarIcon.shared.attach(speaker: s)
-        Highlight.shared.attach(speaker: s)
-        AXTextSource.startTracking()
+        if !args.contains("--skip-hl") { Highlight.shared.attach(speaker: s) }
+        if !args.contains("--skip-ax") { AXTextSource.startTracking() }
         Reader.shared.speaker = s
-        HotKeys.shared.register()
+        if !args.contains("--skip-hk") { HotKeys.shared.register() }
         appLog("launch: AXIsProcessTrusted=\(AXTextSource.isTrusted(prompt: false)) screenRecording=\(CGPreflightScreenCaptureAccess())")
         if args.contains("--selftest-align") { exit(WordMapper.selfTestRepeats() ? 0 : 1) }
         if let i = args.firstIndex(of: "--read-app"), i + 1 < args.count {
@@ -56,6 +58,7 @@ struct ReadAloudApp: App {
                 DispatchQueue.main.asyncAfter(deadline: .now() + v[2]) {
                     let p = CGPoint(x: v[0], y: v[1])
                     appLog("debug-click: posting at \(Int(p.x)),\(Int(p.y)) mode=\(ClickJump.shared.mode)")
+                    CGWarpMouseCursorPosition(CGPoint(x: p.x - 150, y: p.y + 200)); usleep(300_000); CGWarpMouseCursorPosition(p); CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap); usleep(400_000)
                     for t in [CGEventType.leftMouseDown, .leftMouseUp] { CGEvent(mouseEventSource: nil, mouseType: t, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap) }
                 }
             }
@@ -192,12 +195,9 @@ struct ReadAloudApp: App {
     }
 
     var body: some Scene {
-        MenuBarExtra {
-            PopoverView(speaker: speaker)
-        } label: {
-            MenuBarLabel()
-        }
-        .menuBarExtraStyle(.window)
+        // The status item and popover are owned by StatusController (AppKit). MenuBarExtra(.window) loses track of its
+        // window when it is ordered out behind SwiftUI's back, after which clicks on the icon do nothing.
+        Settings { EmptyView() }
     }
 }
 
