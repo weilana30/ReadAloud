@@ -218,6 +218,31 @@ enum AXTextSource {
         } }
     }
 
+    // MARK: Book text (Kindle: one AX element holds the text of the visible spread)
+
+    /// The element with the longest AXValue string in the window (breadth-first, shallow trees only). Kindle (Catalyst) exposes a single
+    /// generic element whose value is exactly the text of the visible page(s), in reading order, columns included.
+    static func largestValueElement(pid: pid_t, windowTitle: String?, windowFrame: CGRect?) -> (el: AXUIElement, text: String)? {
+        guard isTrusted(prompt: false) else { return nil }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.5)
+        guard let window = findWindow(app: app, title: windowTitle, frame: windowFrame) else { return nil }
+        var queue: [(AXUIElement, Int)] = [(window, 0)], i = 0
+        var best: (AXUIElement, String)?
+        while i < queue.count, i < 400 {
+            let (el, d) = queue[i]; i += 1
+            if let s = attr(el, kAXValueAttribute) as? String, s.utf16.count > (best?.1.utf16.count ?? 0) { best = (el, s) }
+            if d < 14, let kids = attr(el, kAXChildrenAttribute) as? [AXUIElement] { queue += kids.map { ($0, d + 1) } }
+        }
+        return best.map { (el: $0.0, text: $0.1) }
+    }
+
+    /// Current string value of a known element (nil when the element is gone or has no string value).
+    static func stringValue(_ el: AXUIElement) -> String? {
+        AXUIElementSetMessagingTimeout(el, 0.5)
+        return attr(el, kAXValueAttribute) as? String
+    }
+
     // MARK: Helpers
 
     static func attr(_ el: AXUIElement, _ name: String) -> CFTypeRef? {
