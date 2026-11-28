@@ -98,6 +98,14 @@ final class KokoroPlayer {
         onPreparing(false)
     }
 
+    /// After wake (or any system-initiated audio stop): drop a dead engine so the next start() brings the hardware back up.
+    func resetEngineAfterWake(simulateDeath: Bool = false) {
+        let was = audio.isRunning
+        if simulateDeath || !running { node.stop(); audio.stop() }
+        appLog("kokoro: engine after wake: running was \(was), now \(audio.isRunning)")
+        idlePause?.cancel(); idlePause = nil
+    }
+
     func pause() { guard running, !paused else { return }; paused = true; node.pause() }
     func resume() { guard running, paused else { return }; paused = false; node.play() }
     /// Time-pitch only runs when the speed is not 1.0 (bypassing it at 1.0 saves CPU and its latency/artifacts).

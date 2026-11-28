@@ -266,6 +266,19 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         synth.stopSpeaking(at: .immediate)
     }
 
+    /// Called on wake: the audio engines / MLX helper may be dead. Keeps the position, leaves playback paused (play resumes at the same sentence).
+    func recoverAfterWake(simulateDeath: Bool) {
+        let wasSpeaking = isSpeaking, idx = currentIndex
+        restartWork?.cancel(); pendingStop = nil
+        if wasSpeaking { stopCurrent(); isSpeaking = true; isPaused = true }   // backends torn down; play() -> speak(at: currentIndex)
+        #if KOKORO
+        kokoro.resetEngineAfterWake(simulateDeath: simulateDeath)
+        #endif
+        mlx.resetEngineAfterWake(simulateDeath: simulateDeath)
+        MLXManager.shared.recycleHelper()
+        log("wake: recovered (wasSpeaking=\(wasSpeaking) position=\(idx + 1)/\(sentences.count) voice=\(voiceID))")
+    }
+
     func speak(at index: Int) {
         voiceDirty = false
         stopCurrent()
