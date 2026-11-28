@@ -105,6 +105,8 @@ final class StatusController: NSObject, NSPopoverDelegate {
     private var item: NSStatusItem?
     private let popover = NSPopover()
     private var bag = Set<AnyCancellable>()
+    private var outsideClickMonitor: Any?
+    private var localEventMonitor: Any?
 
     func install() {
         guard item == nil, let speaker else { return }
@@ -121,7 +123,7 @@ final class StatusController: NSObject, NSPopoverDelegate {
         let host = NSHostingController(rootView: PopoverView(speaker: speaker))
         host.sizingOptions = .preferredContentSize
         popover.contentViewController = host
-        popover.behavior = .transient
+        popover.behavior = .applicationDefined
         popover.animates = false
         popover.delegate = self
         if CommandLine.arguments.contains("--debug-status-events") {
@@ -173,8 +175,41 @@ final class StatusController: NSObject, NSPopoverDelegate {
         NSApp.activate(ignoringOtherApps: true)
         popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
         popover.contentViewController?.view.window?.makeKey()
+        monitorDismissal()
         appLog("status item: popover opened")
     }
 
-    func close() { if popover.isShown { popover.performClose(nil) } }
+    func close() {
+        stopMonitoringDismissal()
+        if popover.isShown { popover.performClose(nil) }
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        stopMonitoringDismissal()
+    }
+
+    private func monitorDismissal() {
+        stopMonitoringDismissal()
+        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            self?.close()
+        }
+        localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
+            guard let self else { return event }
+            if event.type == .keyDown {
+                if event.keyCode == 53 { self.close(); return nil }
+            } else if event.window !== self.item?.button?.window,
+                      event.window !== self.popover.contentViewController?.view.window,
+                      (event.window?.level.rawValue ?? 0) < NSWindow.Level.popUpMenu.rawValue {
+                self.close()
+            }
+            return event
+        }
+    }
+
+    private func stopMonitoringDismissal() {
+        if let outsideClickMonitor { NSEvent.removeMonitor(outsideClickMonitor) }
+        if let localEventMonitor { NSEvent.removeMonitor(localEventMonitor) }
+        outsideClickMonitor = nil
+        localEventMonitor = nil
+    }
 }
