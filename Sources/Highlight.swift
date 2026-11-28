@@ -18,6 +18,7 @@ final class Highlight: ObservableObject {
         let frame: CGRect?       // coarse fallback: source frame of the sentence
         let sentence: String
         let words: [SourceWord]
+        let wordStart: Int       // expected index of the sentence's first word in `words` (disambiguates repeated phrases)
         let clip: CGRect?        // visible part of a scrolling page: nothing is drawn outside it (toolbar, status bar)
         var map: SentenceMap?
     }
@@ -43,13 +44,13 @@ final class Highlight: ObservableObject {
     }
 
     /// A sentence started: maps its words to screen rects in the background, then shows them.
-    func begin(id: Int, sentence: String, words: [SourceWord], win: CGRect, windowID: CGWindowID, frame: CGRect?, clip: CGRect? = nil) {
-        ctx = Ctx(id: id, win: win, windowID: windowID, frame: frame, sentence: sentence, words: words, clip: clip, map: nil)
+    func begin(id: Int, sentence: String, words: [SourceWord], win: CGRect, windowID: CGWindowID, frame: CGRect?, clip: CGRect? = nil, wordStart: Int = 0) {
+        ctx = Ctx(id: id, win: win, windowID: windowID, frame: frame, sentence: sentence, words: words, wordStart: wordStart, clip: clip, map: nil)
         wordLoc = nil
         refresh()
         guard enabled else { return }
         DispatchQueue.global(qos: .userInitiated).async {
-            let m = WordMapper.build(sentence: sentence, words: words, fallbackFrame: frame)
+            let m = WordMapper.build(sentence: sentence, words: words, fallbackFrame: frame, from: wordStart)
             DispatchQueue.main.async {
                 guard self.ctx?.id == id else { return }
                 self.ctx?.map = m
@@ -82,7 +83,7 @@ final class Highlight: ObservableObject {
         guard let c = ctx, enabled else { done?(); return }
         let id = c.id
         DispatchQueue.global(qos: .userInitiated).async {
-            let m = WordMapper.build(sentence: c.sentence, words: c.words, fallbackFrame: c.frame)
+            let m = WordMapper.build(sentence: c.sentence, words: c.words, fallbackFrame: c.frame, from: c.wordStart)
             DispatchQueue.main.async {
                 if self.ctx?.id == id { self.ctx?.map = m; self.shiftDy = 0; self.view?.setScrollShift(0); self.refresh() }
                 done?()

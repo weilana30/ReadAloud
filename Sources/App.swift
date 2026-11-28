@@ -29,6 +29,7 @@ struct ReadAloudApp: App {
         Reader.shared.speaker = s
         HotKeys.shared.register()
         appLog("launch: AXIsProcessTrusted=\(AXTextSource.isTrusted(prompt: false)) screenRecording=\(CGPreflightScreenCaptureAccess())")
+        if args.contains("--selftest-align") { exit(WordMapper.selfTestRepeats() ? 0 : 1) }
         if let i = args.firstIndex(of: "--read-app"), i + 1 < args.count {
             let name = args[i + 1]
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { Reader.shared.readApp(named: name) }

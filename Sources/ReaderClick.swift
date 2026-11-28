@@ -109,6 +109,19 @@ extension Reader {
         return mine.first { i in WordMapper.axRect(words[i], live: words[i].ax.flatMap { AXTextSource.frame(of: $0) }).map { $0.insetBy(dx: -3, dy: -2).contains(p) } ?? false }
     }
 
+    /// Word index where each sentence starts: sentences are aligned to the word list in reading order, each searched only
+    /// from where the previous one ended, so a phrase repeated earlier on the page is never matched in place of this copy.
+    static func sentenceStarts(_ texts: [String], words: [SourceWord]) -> [Int] {
+        var cursor = 0
+        return texts.map { s in
+            guard cursor < words.count else { return cursor }
+            let al = WordMapper.align(WordMapper.tokenize(s), words, from: cursor).flatMap { $0 }
+            guard let lo = al.min(), let hi = al.max(), lo >= cursor else { return cursor }
+            cursor = hi + 1
+            return lo
+        }
+    }
+
     /// Sentence (index into `texts`) that owns source word `wi`; sentences are aligned to the word list in reading order.
     static func sentenceOfWord(_ wi: Int, texts: [String], words: [SourceWord]) -> Int? {
         var cursor = 0, firstLo: Int?
