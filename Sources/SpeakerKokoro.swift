@@ -1,6 +1,17 @@
 import AVFoundation
 
 extension Speaker {
+    /// Shared by the Kokoro and MLX players: a sentence's audio has begun.
+    func kokoroSentence(_ idx: Int) {
+        guard kokoroActive || mlxActive, idx < sentences.count else { return }
+        currentIndex = idx
+        currentSentence = sentences[idx]
+        currentWordRange = nil
+        if paragraphs[idx] != paraStart.para { paraStart = (paragraphs[idx], Date()) }
+        log("sentence \(idx + 1)/\(sentences.count): \(sentences[idx].prefix(60))")
+        onSentenceStart?(idx, sentences[idx])
+    }
+
     #if KOKORO
     /// Kokoro path of speak(at:): same state changes, but the sentence-start event fires when its audio actually begins.
     func speakKokoro(at index: Int, sid: Int) {
@@ -15,16 +26,6 @@ extension Speaker {
         isPaused = false
         log("kokoro: start at sentence \(index + 1)/\(sentences.count) sid=\(sid)")
         kokoro.start(at: index, sid: sid, rate: speed)
-    }
-
-    func kokoroSentence(_ idx: Int) {
-        guard kokoroActive || mlxActive, idx < sentences.count else { return }
-        currentIndex = idx
-        currentSentence = sentences[idx]
-        currentWordRange = nil
-        if paragraphs[idx] != paraStart.para { paraStart = (paragraphs[idx], Date()) }
-        log("sentence \(idx + 1)/\(sentences.count): \(sentences[idx].prefix(60))")
-        onSentenceStart?(idx, sentences[idx])
     }
 
     /// Look-ahead for the next page (AX text before scrolling, top-band OCR): pre-synthesizes its first sentences. Kokoro only.

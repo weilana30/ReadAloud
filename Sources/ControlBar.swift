@@ -228,6 +228,17 @@ final class ControlBarController: ObservableObject {
     static let height: CGFloat = 46
     static let collapsedWidth: CGFloat = 124
     static let expandedWidth: CGFloat = 492
+    static let enabledKey = "showFloatingBar"
+
+    /// "Show floating bar" (gear menu). Off by default: the menu bar popover is the only UI. Persisted.
+    var enabled: Bool {
+        get { UserDefaults.standard.bool(forKey: Self.enabledKey) }
+        set {
+            UserDefaults.standard.set(newValue, forKey: Self.enabledKey)
+            objectWillChange.send()
+            if !newValue { hide() } else if let s = speaker, s.isSpeaking || s.isPaused { show() }
+        }
+    }
 
     @Published private(set) var isVisible = false
     let model = ControlBarModel()
@@ -247,10 +258,11 @@ final class ControlBarController: ObservableObject {
         installMonitors()
     }
 
-    func toggle() { isVisible ? hide() : show() }
+    func toggle() { isVisible ? hide() : show(force: true) }
 
-    func show() {
-        guard !isVisible, !SelfTest.shared.active, let speaker else { return }   // --selftest-pages runs without UI (nothing to click by accident)
+    /// `force` is for the debug flags; normal auto-show (reading started) happens only when "Show floating bar" is on.
+    func show(force: Bool = false) {
+        guard force || enabled, !isVisible, !SelfTest.shared.active, let speaker else { return }   // --selftest-pages runs without UI (nothing to click by accident)
         if panel == nil { buildPanel(speaker) }
         guard let panel else { return }
         isVisible = true

@@ -4,9 +4,11 @@ import ApplicationServices
 /// ⌥-click a word in the window being read: continue from the start of that word's sentence.
 extension Reader {
     /// Called on the main thread for every ⌥-click. Returns true when the click landed on a mapped word (so the event can be swallowed).
-    func optionClick(at p: CGPoint) -> Bool {
-        appLog("click-jump: ⌥-click at \(Int(p.x)),\(Int(p.y))")
-        guard let speaker, readingApp != nil, let t = target, speaker.loadGeneration == speakerGen, speaker.sentenceCount > 0,
+    /// `plain`: a plain click in "Click to jump" mode (otherwise ⌥-click).
+    func optionClick(at p: CGPoint, plain: Bool = false) -> Bool {
+        appLog("click-jump: \(plain ? "click" : "⌥-click") at \(Int(p.x)),\(Int(p.y))")
+        guard !Reader.pointInOwnWindow(p),
+               let speaker, readingApp != nil, let t = target, speaker.loadGeneration == speakerGen, speaker.sentenceCount > 0,
               let cur = Reader.currentWindow(t), cur.frame.contains(p), Reader.topWindowID(at: p) == t.windowID, !fetching else {
             appLog("click-jump: ignored (outside the reading window, covered, or nothing loaded)"); return false
         }
@@ -37,7 +39,7 @@ extension Reader {
         let g = gen
         Task.detached {
             guard let c = await Reader.fetchChunk(t), let wi = Reader.hitWord(p, words: c.words, pid: t.pid) else {
-                appLog("jump: ⌥-click at \(Int(p.x)),\(Int(p.y)) is not on a readable word"); return
+                appLog("jump: click at \(Int(p.x)),\(Int(p.y)) is not on a readable word"); return
             }
             let fp = await Reader.fingerprint(t, source: c.source)
             DispatchQueue.main.async {
@@ -50,6 +52,15 @@ extension Reader {
     }
 
     // MARK: Hit testing
+
+    /// True when `p` (global top-left coordinates) is inside one of our own visible windows that takes mouse events (popover, control bar).
+    static func pointInOwnWindow(_ p: CGPoint) -> Bool {
+        let top = NSScreen.screens.first?.frame.maxY ?? 0
+        return NSApp.windows.contains { w in
+            w.isVisible && !w.ignoresMouseEvents && w.alphaValue > 0.1 &&
+            CGRect(x: w.frame.minX, y: top - w.frame.maxY, width: w.frame.width, height: w.frame.height).contains(p)
+        }
+    }
 
     /// Front-most normal window at `p` (ignores our own click-through panels).
     static func topWindowID(at p: CGPoint) -> CGWindowID? {

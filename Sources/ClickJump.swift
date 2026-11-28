@@ -1,10 +1,28 @@
 import AppKit
 import ApplicationServices
+import Combine
 
-/// Watches for ⌥-clicks. Uses a session event tap so a click on a mapped word can be swallowed;
-/// falls back to a passive global monitor when the tap cannot be created.
-final class ClickJump {
+/// Watches for ⌥-clicks, and for plain clicks while "Click to jump" mode is on. Uses a session event tap so a click on a
+/// mapped word can be swallowed; falls back to a passive global monitor when the tap cannot be created.
+final class ClickJump: ObservableObject {
     static let shared = ClickJump()
+    /// "Click to jump" mode (popover toggle): a plain click on a word in the window being read jumps there. Not persisted.
+    @Published var mode = false {
+        didSet {
+            guard mode != oldValue else { return }
+            if mode { start() }
+            appLog("click-to-jump mode = \(mode ? "on" : "off")")
+        }
+    }
+    private var bag = Set<AnyCancellable>()
+
+    /// The mode turns itself off once reading has stopped (a pause keeps it).
+    func attach(speaker: Speaker) {
+        speaker.$isSpeaking.combineLatest(speaker.$isPaused).map { $0 || $1 }.removeDuplicates()
+            .debounce(for: .seconds(1), scheduler: DispatchQueue.main)
+            .sink { [weak self] active in if !active, self?.mode == true { self?.mode = false } }.store(in: &bag)
+    }
+
     private var tap: CFMachPort?
     private var monitor: Any?
     fileprivate var swallowUp = false
@@ -13,7 +31,7 @@ final class ClickJump {
     func start() {
         guard !started, AXTextSource.isTrusted(prompt: false) else { return }
         started = true
-        let mask: CGEventMask = (1 << CGEventType.leftMouseDown.rawValue) | (1 << CGEventType.leftMouseUp.rawValue)
+        let mask: CGEventMask = (1 << CGEventType.leftMouseDown.rawValue) | (1 << CGEventType.leftMouseUp.rawValue) | (1 << CGEventType.leftMouseDragged.rawValue)
         if let t = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap, eventsOfInterest: mask,
                                      callback: clickTapCallback, userInfo: Unmanaged.passUnretained(self).toOpaque()) {
             tap = t
@@ -40,8 +58,12 @@ private func clickTapCallback(_ proxy: CGEventTapProxy, _ type: CGEventType, _ e
     case .tapDisabledByTimeout, .tapDisabledByUserInput: me.reenable()
     case .leftMouseDown:
         let f = event.flags
-        guard f.contains(.maskAlternate), f.intersection([.maskCommand, .maskControl]).isEmpty else { break }
-        if Reader.shared.optionClick(at: event.location) { me.swallowUp = true; return nil }
+        let option = f.contains(.maskAlternate) && f.intersection([.maskCommand, .maskControl]).isEmpty
+        let plain = me.mode && f.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift]).isEmpty
+        guard option || plain else { break }
+        if Reader.shared.optionClick(at: event.location, plain: !option) { me.swallowUp = true; return nil }
+    case .leftMouseDragged:
+        if me.swallowUp { return nil }
     case .leftMouseUp:
         if me.swallowUp { me.swallowUp = false; return nil }
     default: break

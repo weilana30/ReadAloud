@@ -22,6 +22,8 @@ struct ReadAloudApp: App {
         _speaker = StateObject(wrappedValue: s)
         let args = CommandLine.arguments
         ControlBarController.shared.attach(speaker: s)
+        ClickJump.shared.attach(speaker: s)
+        MenuBarIcon.shared.attach(speaker: s)
         Highlight.shared.attach(speaker: s)
         AXTextSource.startTracking()
         Reader.shared.speaker = s
@@ -41,6 +43,43 @@ struct ReadAloudApp: App {
                     for t in [CGEventType.leftMouseDown, .leftMouseUp] {
                         let e = CGEvent(mouseEventSource: nil, mouseType: t, mouseCursorPosition: p, mouseButton: .left)
                         e?.flags = .maskAlternate; e?.post(tap: .cghidEventTap)
+                    }
+                }
+            }
+        }
+        // Debug: --debug-click "x,y,delaySeconds;..." posts a synthetic plain click (global top-left coords); --debug-clickmode "on@2,off@9" sets Click-to-jump mode.
+        if let i = args.firstIndex(of: "--debug-click"), i + 1 < args.count {
+            for item in args[i + 1].split(separator: ";") {
+                let v = item.split(separator: ",").compactMap { Double($0) }
+                guard v.count == 3 else { continue }
+                DispatchQueue.main.asyncAfter(deadline: .now() + v[2]) {
+                    let p = CGPoint(x: v[0], y: v[1])
+                    appLog("debug-click: posting at \(Int(p.x)),\(Int(p.y)) mode=\(ClickJump.shared.mode)")
+                    for t in [CGEventType.leftMouseDown, .leftMouseUp] { CGEvent(mouseEventSource: nil, mouseType: t, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap) }
+                }
+            }
+        }
+        if let i = args.firstIndex(of: "--debug-clickmode"), i + 1 < args.count {
+            for step in args[i + 1].split(separator: ",") {
+                let a = step.split(separator: "@"); guard a.count == 2, let at = Double(a[1]) else { continue }
+                DispatchQueue.main.asyncAfter(deadline: .now() + at) { ClickJump.shared.mode = a[0] == "on" }
+            }
+        }
+        // Debug: --debug-hotkey "r@3,l@6,rk@9,lk@12" fires next/previous paragraph: r/l through the hotkey handler, rk/lk as real synthetic ⌃⌥→ / ⌃⌥← key events.
+        if let i = args.firstIndex(of: "--debug-hotkey"), i + 1 < args.count {
+            for step in args[i + 1].split(separator: ",") {
+                let a = step.split(separator: "@"); guard a.count == 2, let at = Double(a[1]) else { continue }
+                DispatchQueue.main.asyncAfter(deadline: .now() + at) {
+                    appLog("debug-hotkey: \(a[0])")
+                    switch a[0] {
+                    case "r": HotKeys.shared.fire(3)
+                    case "l": HotKeys.shared.fire(4)
+                    default:
+                        let key = CGKeyCode(a[0] == "rk" ? kVK_RightArrow : kVK_LeftArrow)
+                        for down in [true, false] {
+                            let e = CGEvent(keyboardEventSource: CGEventSource(stateID: .hidSystemState), virtualKey: key, keyDown: down)
+                            e?.flags = [.maskControl, .maskAlternate]; e?.post(tap: .cghidEventTap)
+                        }
                     }
                 }
             }
@@ -134,16 +173,19 @@ struct ReadAloudApp: App {
                 fflush(stdout); exit(0)
             }
         }
-        if let i = args.firstIndex(of: "--render-popover"), i + 1 < args.count {
+        if let i = args.firstIndex(of: "--render-icon"), i + 1 < args.count {
+            let path = args[i + 1]
+            DispatchQueue.main.async { renderMenuBarIcons(prefix: path); exit(0) }
+        } else if let i = args.firstIndex(of: "--render-popover"), i + 1 < args.count {
             let path = args[i + 1]
             DispatchQueue.main.async { renderPopover(path: path, speaker: s); exit(0) }
         } else if let i = args.firstIndex(of: "--render-bar"), i + 1 < args.count {
             let path = args[i + 1]
             DispatchQueue.main.async { s.load(text: sampleText); renderControlBar(path: path, speaker: s); exit(0) }
         } else {
-            if args.contains("--show-bar") { DispatchQueue.main.async { ControlBarController.shared.show() } }
+            if args.contains("--show-bar") { DispatchQueue.main.async { ControlBarController.shared.show(force: true) } }
             if args.contains("--debug-speak") {
-                DispatchQueue.main.async { s.load(text: sampleText); s.play(); ControlBarController.shared.show() }
+                DispatchQueue.main.async { s.load(text: sampleText); s.play(); ControlBarController.shared.show(force: true) }
             }
         }
     }
@@ -152,7 +194,7 @@ struct ReadAloudApp: App {
         MenuBarExtra {
             PopoverView(speaker: speaker)
         } label: {
-            Image(systemName: "waveform")
+            MenuBarLabel()
         }
         .menuBarExtraStyle(.window)
     }
@@ -165,7 +207,7 @@ func appLog(_ m: String) {
     if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(d); try? h.close() } else { try? d.write(to: url) }
 }
 
-/// Global hotkeys via Carbon. Read selection: ⌥⎋. Play/pause: ⌃⌥Space (⌥⇧Space is easily hit while typing).
+/// Global hotkeys via Carbon. Read selection: ⌥⎋. Play/pause: ⌃⌥Space (⌥⇧Space is easily hit while typing). Next / previous paragraph: ⌃⌥→ / ⌃⌥←.
 final class HotKeys {
     static let shared = HotKeys()
     private var refs: [EventHotKeyRef?] = []
@@ -176,17 +218,24 @@ final class HotKeys {
             var id = EventHotKeyID()
             GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
                               nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
-            DispatchQueue.main.async {
-                switch id.id {
-                case 1: Reader.shared.readSelection()
-                case 2: Reader.shared.speaker?.togglePlayPause()
-                default: break
-                }
-            }
+            DispatchQueue.main.async { HotKeys.shared.fire(id.id) }
             return noErr
         }, 1, &spec, nil, nil)
         add(id: 1, key: UInt32(kVK_Escape), mods: UInt32(optionKey))
         add(id: 2, key: UInt32(kVK_Space), mods: UInt32(controlKey | optionKey))
+        add(id: 3, key: UInt32(kVK_RightArrow), mods: UInt32(controlKey | optionKey))
+        add(id: 4, key: UInt32(kVK_LeftArrow), mods: UInt32(controlKey | optionKey))
+    }
+
+    func fire(_ id: UInt32) {
+        appLog("hotkey fired: \(id)")
+        switch id {
+        case 1: Reader.shared.readSelection()
+        case 2: Reader.shared.speaker?.togglePlayPause()
+        case 3: Reader.shared.speaker?.nextParagraph()
+        case 4: Reader.shared.speaker?.previousParagraph()
+        default: break
+        }
     }
 
     private func add(id: UInt32, key: UInt32, mods: UInt32) {

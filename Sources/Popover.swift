@@ -62,25 +62,6 @@ private struct Row: View {
     }
 }
 
-private struct SwitchRow: View {
-    let symbol: String
-    let title: String
-    let isOn: Bool
-    let set: (Bool) -> Void
-    var body: some View {
-        Row(symbol: symbol, title: title, action: { set(!isOn) })
-            .overlay(alignment: .trailing) {
-                ZStack(alignment: isOn ? .trailing : .leading) {
-                    Capsule().fill(isOn ? Color.accentColor : Color.primary.opacity(0.2))
-                    Circle().fill(Color.white).padding(2).shadow(radius: 0.5)
-                }
-                .frame(width: 30, height: 18).padding(.trailing, 8).allowsHitTesting(false)
-                .animation(uiAnimation(), value: isOn)
-            }
-            .accessibilityValue(isOn ? "On" : "Off")
-    }
-}
-
 private struct SpeedSlider: View {
     @Binding var value: Double
     var body: some View {
@@ -142,6 +123,7 @@ struct PopoverView: View {
     @ObservedObject var speaker: Speaker
     @ObservedObject private var reader = Reader.shared
     @ObservedObject private var highlight = Highlight.shared
+    @ObservedObject private var clickJump = ClickJump.shared
     var demo = false                    // offscreen rendering: solid background, plain stand-ins for system menus
     @State private var loginOn = SMAppService.mainApp.status == .enabled
     @State private var loginMessage: String?
@@ -150,6 +132,7 @@ struct PopoverView: View {
 
     private var playing: Bool { speaker.isSpeaking && !speaker.isPaused }
     private var loaded: Bool { speaker.isSpeaking || speaker.isPaused }
+    private var progress: Double { speaker.sentenceCount > 0 ? Double(speaker.currentIndex + 1) / Double(speaker.sentenceCount) : 0 }
     private var voiceChoices: [VoiceInfo] {
         speaker.voices.contains { $0.id.hasPrefix("kokoro:") || $0.id.hasPrefix("mlx:") } ? speaker.voices : VoiceCuration.top(speaker.voices, selected: speaker.voiceID)
     }
@@ -170,15 +153,13 @@ struct PopoverView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
+            if loaded { nowPlaying.padding(.top, 8) }
             PrimaryButton(symbol: loaded ? "macwindow" : "play.circle.fill",
                           title: loaded ? "Read another window…" : "Start reading", prominent: !loaded, action: start)
                 .padding(.top, 10)
-            Text("⌥Esc reads a selection · ⌥-click jumps to a word").font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.8)
+            Text("⌥Esc read selection · ⌃⌥←/→ paragraph · ⌥-click jump").font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.8)
                 .frame(maxWidth: .infinity).padding(.top, 6)
             Divider().padding(.vertical, 8)
-            if reader.isBookLike {
-                SwitchRow(symbol: "book.pages", title: "Turn pages automatically", isOn: reader.autoTurnPages) { reader.autoTurnPages = $0 }
-            }
             voiceRow
             if robotic {
                 Button(action: Self.openVoiceSettings) {
@@ -228,13 +209,36 @@ struct PopoverView: View {
                 }
             }
             Spacer(minLength: 4)
-            if loaded || demo {
+        }
+        .padding(.horizontal, 8).padding(.top, 2)
+    }
+
+    /// Reading state: the sentence being spoken (spoken word in the accent color), thin progress line, and the controls.
+    private var nowPlaying: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(speaker.currentSentence.isEmpty ? AttributedString("…") : ControlBarView.attributedCaption(speaker.currentSentence, word: speaker.currentWordRange, maxChars: 40))
+                .font(.system(size: 12)).foregroundStyle(.secondary)
+                .lineLimit(1).truncationMode(.tail).frame(maxWidth: .infinity, alignment: .leading)
+            GeometryReader { g in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.primary.opacity(0.1))
+                    Capsule().fill(Color.primary.opacity(0.45)).frame(width: g.size.width * progress)
+                }
+            }
+            .frame(height: 2)
+            HStack(spacing: 2) {
                 TransportButton(symbol: "backward.fill", label: "Previous paragraph") { speaker.previousParagraph() }
                 TransportButton(symbol: playing ? "pause.fill" : "play.fill", label: playing ? "Pause" : "Play") { speaker.togglePlayPause() }
                 TransportButton(symbol: "forward.fill", label: "Next paragraph") { speaker.nextParagraph() }
+                Spacer(minLength: 4)
+                if reader.isBookLike {
+                    TransportButton(symbol: "book.pages", label: "Turn pages automatically", on: reader.autoTurnPages) { reader.autoTurnPages.toggle() }
+                }
+                TransportButton(symbol: "cursorarrow.click", label: "Click to jump", on: clickJump.mode) { clickJump.mode.toggle() }
+                TransportButton(symbol: "stop.fill", label: "Stop") { ControlBarController.shared.close() }
             }
         }
-        .padding(.horizontal, 8).padding(.top, 2)
+        .padding(.horizontal, 8)
     }
 
     private var voiceLabel: some View {
@@ -282,6 +286,7 @@ struct PopoverView: View {
             } else {
                 Menu {
                     Toggle("Highlight words", isOn: Binding(get: { highlight.enabled }, set: { highlight.enabled = $0 }))
+                    Toggle("Show floating bar", isOn: Binding(get: { ControlBarController.shared.enabled }, set: { ControlBarController.shared.enabled = $0 }))
                     Toggle("Launch at login", isOn: Binding(get: { loginOn }, set: { setLogin($0) }))
                     Button("Get more natural voices…", action: Self.openVoiceSettings)
                     Divider()
@@ -337,15 +342,20 @@ struct PopoverView: View {
 }
 
 private struct TransportButton: View {
-    let symbol: String, label: String, action: () -> Void
+    let symbol: String, label: String
+    var on: Bool? = nil                 // non-nil: a toggle (accent-filled when on)
+    let action: () -> Void
     @State private var hover = false
     var body: some View {
         Image(systemName: symbol).font(.system(size: 12, weight: .semibold)).frame(width: 28, height: 28)
-            .background(Circle().fill(Color.primary.opacity(hover ? 0.12 : 0)))
+            .foregroundStyle(on == true ? Color.white : on == false ? Color.secondary : Color.primary)
+            .background(Circle().fill(on == true ? Color.accentColor.opacity(hover ? 0.85 : 1) : Color.primary.opacity(hover ? 0.12 : 0)))
             .contentShape(Circle())
             .onHover { hover = $0 }
             .onTapGesture(perform: action)
+            .help(label)
             .accessibilityLabel(label).accessibilityAddTraits(.isButton)
+            .accessibilityValue(on.map { $0 ? "On" : "Off" } ?? "")
     }
 }
 
@@ -353,7 +363,7 @@ private struct TransportButton: View {
 
 @MainActor
 func renderPopover(path: String, speaker: Speaker) {
-    for (scheme, name) in [(ColorScheme.light, "light"), (.dark, "dark")] {
+    func render(_ name: String, _ scheme: ColorScheme) {
         let view = PopoverView(speaker: speaker, demo: true)
             .padding(20).background(scheme == .dark ? Color(white: 0.3) : Color(white: 0.8))
             .environment(\.colorScheme, scheme)
@@ -363,4 +373,12 @@ func renderPopover(path: String, speaker: Speaker) {
             try? png.write(to: URL(fileURLWithPath: "\(path)-\(name).png"))
         }
     }
+    render("idle-light", .light); render("idle-dark", .dark)
+    // Reading state: a book/web page (page-turn toggle), Click to jump on, mid-sentence with the word highlighted.
+    speaker.load(text: "Welcome to Read Aloud. This is a short paragraph used to test sentence by sentence playback, with a deliberately long line so the caption has to keep the spoken word in view. Each sentence is queued as its own utterance.")
+    speaker.forward(); speaker.pause()
+    speaker.currentWordRange = (speaker.currentSentence as NSString).range(of: "caption")
+    Reader.shared.debugForceBook()
+    ClickJump.shared.mode = true
+    render("reading-light", .light); render("reading-dark", .dark)
 }

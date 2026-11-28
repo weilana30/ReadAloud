@@ -29,9 +29,9 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     @Published var voiceGroups: [VoiceGroup] = []
     static let autoUpgradedKey = "autoUpgradedVoice"
     static let autoUpgradedKokoroKey = "autoUpgradedKokoro"
-    #if KOKORO
-    /// True while the Kokoro backend (not AVSpeechSynthesizer) owns playback.
+    /// True while the Kokoro backend (not AVSpeechSynthesizer) owns playback (always false without Kokoro).
     var kokoroActive = false
+    #if KOKORO
     lazy var kokoro: KokoroPlayer = {
         let k = KokoroPlayer()
         k.count = { [unowned self] in self.sentences.count }
