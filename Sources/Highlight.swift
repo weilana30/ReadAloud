@@ -55,7 +55,10 @@ final class Highlight: ObservableObject {
                 guard self.ctx?.id == id else { return }
                 self.ctx?.map = m
                 self.view?.setScrollShift(0); self.shiftDy = 0
-                appLog("hl map #\(id): \(m.exactCount)/\(m.words.count) words with exact boxes")
+                let real = m.words.filter { !WordMapper.norm($0.text).isEmpty }
+                let have = real.filter { !$0.rects.isEmpty }.count, exact = real.filter { !$0.rects.isEmpty && !$0.approx }.count
+                let missing = real.filter { $0.rects.isEmpty }.map(\.text).prefix(8).joined(separator: " ")
+                appLog("[\(getpid())] hl map #\(id): exact \(exact)/\(real.count) (\(real.isEmpty ? 100 : exact * 100 / real.count)%), interpolated \(m.approxCount), drawable \(have)/\(real.count), \(m.lines.count) tint rects" + (missing.isEmpty ? "" : " | no box: \(missing)"))
                 Reader.shared.highlightMapped(id: id, exact: m.exactCount, total: m.words.count)
                 self.refresh()
             }
@@ -104,9 +107,13 @@ final class Highlight: ObservableObject {
         var word: [CGRect] = []
         if let m = c.map, let loc = wordLoc, let i = m.index(of: loc) {
             word = m.words[i].rects.flatMap(visible)
+            // A word that could not be placed keeps the pill on the nearest earlier word instead of dropping it.
+            if word.isEmpty, let p = (0..<i).reversed().first(where: { !m.words[$0].rects.isEmpty }) { word = m.words[p].rects.flatMap(visible) }
             let key = "\(c.id):\(i)"
             if key != lastLogged {
                 lastLogged = key
+                let st = WordMapper.norm(m.words[i].text).isEmpty ? "punct" : m.words[i].rects.isEmpty ? "NONE" : (m.words[i].approx ? "approx" : "exact")
+                appLog("[\(getpid())] hlstat #\(c.id) w\(i) '\(m.words[i].text)' \(st)")
                 let r = m.words[i].rects.first.map { "\(Int($0.minX)),\(Int($0.minY)) \(Int($0.width))x\(Int($0.height))" } ?? "none"
                 appLog("hl word '\(m.words[i].text)' rect=\(r)")
             }

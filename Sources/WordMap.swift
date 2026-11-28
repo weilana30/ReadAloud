@@ -11,13 +11,14 @@ struct SourceWord {
 }
 
 struct WordToken { let text: String; let range: NSRange; let norm: String }
-struct WordBox { let range: NSRange; let text: String; let rects: [CGRect] }
+struct WordBox { let range: NSRange; let text: String; var rects: [CGRect]; var approx = false }
 
 /// Per-sentence mapping from character ranges (UTF-16, within the spoken string) to screen rects.
 struct SentenceMap {
     let words: [WordBox]       // in sentence order
     let lines: [CGRect]        // sentence context: one rect per visual line (or fallback element frames)
     let exactCount: Int        // words with a precise rect
+    var approxCount = 0        // words whose box was interpolated from mapped neighbours
     func index(of loc: Int) -> Int? {
         var best: Int?
         for (i, w) in words.enumerated() where w.range.location <= loc { best = i }
@@ -26,7 +27,35 @@ struct SentenceMap {
 }
 
 enum WordMapper {
-    static func norm(_ s: String) -> String { String(s.lowercased().filter { $0.isLetter || $0.isNumber }) }
+    /// Letters+digits only, lowercased; ligatures (fi fl ...) are expanded and accents dropped (NFKD) so OCR/PDF text lines up with spoken text.
+    /// Quotes, dashes and soft hyphens are not letters, so they vanish.
+    static func norm(_ s: String) -> String {
+        var plain = true
+        for u in s.utf8 where u >= 0x80 { plain = false; break }
+        let t = plain ? s : s.decomposedStringWithCompatibilityMapping
+        return String(t.lowercased().filter { $0.isLetter || $0.isNumber })
+    }
+
+    /// Edit distance within 1 (2 for words of 8+ letters), for tolerating OCR misreads; words under 4 letters must match exactly.
+    static func near(_ a: String, _ b: String) -> Bool {
+        if a == b { return true }
+        let x = Array(a.unicodeScalars), y = Array(b.unicodeScalars)
+        guard min(x.count, y.count) >= 4, abs(x.count - y.count) <= 2 else { return false }
+        let lim = (x.count >= 8 && y.count >= 8) ? 2 : 1
+        guard abs(x.count - y.count) <= lim else { return false }
+        var prev = Array(0...y.count)
+        for i in 1...x.count {
+            var cur = [i] + [Int](repeating: 0, count: y.count)
+            var rowMin = cur[0]
+            for j in 1...y.count {
+                cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (x[i - 1] == y[j - 1] ? 0 : 1))
+                rowMin = min(rowMin, cur[j])
+            }
+            if rowMin > lim { return false }
+            prev = cur
+        }
+        return prev[y.count] <= lim
+    }
 
     private static let wordRegex = try! NSRegularExpression(pattern: "\\S+")
 
@@ -45,41 +74,125 @@ enum WordMapper {
         }
     }
 
-    /// For each token, the indices of the source words it covers (empty = no match). Sequential alignment on normalised text;
-    /// a re-joined hyphenated word covers both pieces.
+    /// For each token, the indices of the source words it covers (empty = no match). Sequential alignment on normalised text
+    /// (exact, then edit distance 1-2 for longer words, which tolerates OCR misreads); a re-joined hyphenated word covers both pieces,
+    /// and a source word holding several tokens (em-dash joins) is shared by them.
     /// `from` is the expected start (word index): the anchor is the first match at or after it, else the match nearest to it
     /// (never simply the first on the page, which is wrong when the same phrase occurs earlier).
     static func align(_ tokens: [WordToken], _ W: [SourceWord], from: Int = 0) -> [[Int]] {
         var out = [[Int]](repeating: [], count: tokens.count)
         let real = tokens.indices.filter { !tokens[$0].norm.isEmpty }
         guard !real.isEmpty, !W.isEmpty else { return out }
-        // Find an anchor: first token (within the first few) whose next few tokens line up with some run of source words.
+        func eq(_ a: String, _ b: String) -> Bool { a == b || near(a, b) }
+        // Anchor: first token (within the first few) whose next few tokens line up with some run of source words.
         var start: (a: Int, p: Int)?
-        outer: for a in 0..<min(8, real.count) {
-            let need = min(3, real.count - a)
-            var best = 0, bestP = -1
-            let hint = min(max(from, 0), W.count)
-            // Forward from the hint first (a full match ends the search), then backwards from it, nearest first.
-            for p in Array(hint..<W.count) + Array((0..<hint).reversed()) {
-                var sc = 0
-                for k in 0..<min(4, real.count - a) where p + k < W.count && W[p + k].norm == tokens[real[a + k]].norm { sc += 1 }
-                if sc > best { best = sc; bestP = p }
-                if sc == min(4, real.count - a) && p >= hint { break }
+        let hint = min(max(from, 0), W.count)
+        let order = Array(hint..<W.count) + Array((0..<hint).reversed())   // forward from the hint first, then backwards, nearest first
+        for need in [3, 2, 1] where start == nil {
+            for a in 0..<min(8, real.count) {
+                let span = min(4, real.count - a)
+                guard span >= need else { continue }
+                var best = 0, bestP = -1
+                for p in order {
+                    var sc = 0
+                    for k in 0..<span where p + k < W.count && eq(W[p + k].norm, tokens[real[a + k]].norm) { sc += 1 }
+                    if sc > best { best = sc; bestP = p }
+                    if sc == span && p >= hint { break }
+                }
+                if best >= need, bestP >= 0, need > 1 || tokens[real[a]].norm.count >= 5 { start = (a, bestP); break }
             }
-            if best >= need && bestP >= 0 { start = (a, bestP); break outer }
         }
         guard let st = start else { return out }
         var j = st.p
-        for ti in real[st.a...] {
+        // Tokens before the anchor sit just before it in the source.
+        var q = j - 1
+        for ti in real[0..<st.a].reversed() where q >= 0 && eq(W[q].norm, tokens[ti].norm) { out[ti] = [q]; q -= 1 }
+        var ri = st.a
+        while ri < real.count {
+            let ti = real[ri]; ri += 1
             let t = tokens[ti]
             guard j < W.count else { break }
             if W[j].norm == t.norm { out[ti] = [j]; j += 1; continue }
+            // The token spans several source words (line-break hyphen, a word split by OCR).
             var acc = W[j].norm, k = j
             while acc.count < t.norm.count && k + 1 < W.count { k += 1; acc += W[k].norm }
-            if acc == t.norm { out[ti] = Array(j...k); j = k + 1; continue }
-            if let m = (j + 1..<min(W.count, j + 4)).first(where: { W[$0].norm == t.norm }) { out[ti] = [m]; j = m + 1 }
+            if k > j, eq(acc, t.norm) { out[ti] = Array(j...k); j = k + 1; continue }
+            // One source word holds this token and the following ones ("lamp\u{2014}and" read as two words).
+            if W[j].norm.count > t.norm.count, W[j].norm.hasPrefix(t.norm) {
+                var rest = String(W[j].norm.dropFirst(t.norm.count)), r2 = ri
+                var shared: [Int] = []
+                while !rest.isEmpty, r2 < real.count, rest.hasPrefix(tokens[real[r2]].norm) {
+                    shared.append(real[r2]); rest = String(rest.dropFirst(tokens[real[r2]].norm.count)); r2 += 1
+                }
+                if rest.isEmpty, !shared.isEmpty {
+                    out[ti] = [j]; for s in shared { out[s] = [j] }
+                    ri = r2; j += 1; continue
+                }
+            }
+            if near(W[j].norm, t.norm) { out[ti] = [j]; j += 1; continue }
+            // The page lacks this token if the next token matches the current source word.
+            if ri < real.count, eq(W[j].norm, tokens[real[ri]].norm) { continue }
+            // Extra source words in between (footnote marks, page furniture): look ahead.
+            if let m = (j + 1..<min(W.count, j + 6)).first(where: { eq(W[$0].norm, t.norm) }) { out[ti] = [m]; j = m + 1; continue }
+            // One-for-one misread: the source word after the current one matches the next token.
+            guard ri < real.count else { break }
+            if j + 1 < W.count, eq(W[j + 1].norm, tokens[real[ri]].norm) { j += 1 }
         }
         return out
+    }
+
+    /// Gives boxes to words the page text could not be matched to, from their mapped neighbours: words in a gap are laid out along
+    /// the neighbours' line in proportion to their length; across a line break, the rest of the first line then the start of the next.
+    /// Returns how many words were filled in.
+    static func interpolate(_ boxes: inout [WordBox]) -> Int {
+        guard boxes.contains(where: { !$0.rects.isEmpty }) else { return 0 }
+        let n = boxes.count
+        var filled = 0
+        let mapped = boxes.flatMap(\.rects)
+        func extent(_ r: CGRect) -> (lo: CGFloat, hi: CGFloat) {
+            var lo = r.minX, hi = r.maxX
+            for q in mapped where abs(q.midY - r.midY) < r.height * 0.6 { lo = min(lo, q.minX); hi = max(hi, q.maxX) }
+            return (lo, hi)
+        }
+        let chars = boxes.reduce(0) { $0 + ($1.rects.isEmpty ? 0 : max(1, norm($1.text).count)) }
+        let avgChar = chars > 0 ? mapped.reduce(0) { $0 + $1.width } / CGFloat(chars) : 6
+        var i = 0
+        while i < n {
+            guard boxes[i].rects.isEmpty else { i += 1; continue }
+            var j = i
+            while j < n, boxes[j].rects.isEmpty { j += 1 }
+            let run = (i..<j).filter { !norm(boxes[$0].text).isEmpty }
+            defer { i = j }
+            guard !run.isEmpty else { continue }
+            let prev = i > 0 ? boxes[i - 1].rects.last : nil, next = j < n ? boxes[j].rects.first : nil
+            let wts = run.map { CGFloat(max(1, norm(boxes[$0].text).count)) }
+            let tot = wts.reduce(0, +)
+            // Row segments between the neighbours: (row rect, x0, x1).
+            var segs: [(CGRect, CGFloat, CGFloat)] = []
+            if let p = prev, let q = next {
+                if abs(p.midY - q.midY) < max(p.height, q.height) * 0.6 { segs = [(p, p.maxX, q.minX)] }
+                else { segs = [(p, p.maxX, extent(p).hi), (q, extent(q).lo, q.minX)] }
+            } else if let p = prev { segs = [(p, p.maxX, max(p.maxX + avgChar * tot, extent(p).hi))] }
+            else if let q = next { segs = [(q, min(q.minX - avgChar * tot, extent(q).lo), q.minX)] }
+            let lens = segs.map { max(0, $0.2 - $0.1) }, all = lens.reduce(0, +)
+            guard all > 1 else { continue }
+            var acc: CGFloat = 0
+            for (k, w) in zip(run, wts) {
+                let a = acc / tot * all, b = (acc + w) / tot * all
+                acc += w
+                var off: CGFloat = 0, best: CGRect?
+                for (si, sg) in segs.enumerated() {
+                    let lo = max(a, off), hi = min(b, off + lens[si])
+                    if hi > lo + 0.5 {
+                        let r = CGRect(x: sg.1 + lo - off, y: sg.0.minY, width: hi - lo, height: sg.0.height)
+                        if best == nil || r.width > best!.width { best = r }
+                    }
+                    off += lens[si]
+                }
+                if let r = best { boxes[k].rects = [r.insetBy(dx: 0.5, dy: 0)]; boxes[k].approx = true; filled += 1 }
+            }
+        }
+        return filled
     }
 
     /// Builds the map for one sentence. May call Accessibility (slow): run off the main thread.
@@ -100,13 +213,16 @@ enum WordMapper {
             if !rects.isEmpty { exact += 1 }
             boxes.append(WordBox(range: t.range, text: t.text, rects: rects))
         }
+        let approx = interpolate(&boxes)
         var lines: [CGRect] = []
         for r in boxes.flatMap(\.rects) {
             if let l = lines.last, abs(l.midY - r.midY) < max(l.height, r.height) * 0.6 { lines[lines.count - 1] = l.union(r) }
             else { lines.append(r) }
         }
         if lines.isEmpty { lines = usedFallback.isEmpty ? (fallbackFrame.map { [$0] } ?? []) : usedFallback }
-        return SentenceMap(words: boxes, lines: lines, exactCount: exact)
+        var m = SentenceMap(words: boxes, lines: lines, exactCount: exact)
+        m.approxCount = approx
+        return m
     }
 
     private static func liveFrame(_ w: SourceWord, _ cache: inout [CFHashCode: CGRect]) -> CGRect? {

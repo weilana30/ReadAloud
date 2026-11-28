@@ -12,6 +12,7 @@ final class SelfTest {
     private var origVoice = "", origSpeed = 1.0, started = Date(), done = false
 
     static func configure(args: [String], speaker: Speaker) {
+        if let i = args.firstIndex(of: "--selftest-coverage"), i + 1 < args.count { DispatchQueue.main.async { SelfTestAlign.run(path: args[i + 1]) }; return }
         guard let i = args.firstIndex(of: "--selftest-pages"), i + 1 < args.count else { return }
         let dir = args[i + 1]
         func opt(_ k: String) -> String? { args.firstIndex(of: k).flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } }
