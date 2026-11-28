@@ -108,11 +108,15 @@ final class StatusController: NSObject, NSPopoverDelegate {
 
     func install() {
         guard item == nil, let speaker else { return }
-        let it = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        let it = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        it.autosaveName = "ReadAloud"
         it.button?.image = MenuBarIcon.shared.image
         it.button?.target = self
         it.button?.action = #selector(toggle)
+        it.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        it.button?.toolTip = "Read Aloud"
         item = it
+        appLog("status item: installed after application launch (pid=\(getpid()))")
         MenuBarIcon.shared.$image.receive(on: DispatchQueue.main).sink { [weak it] in it?.button?.image = $0 }.store(in: &bag)
         let host = NSHostingController(rootView: PopoverView(speaker: speaker))
         host.sizingOptions = .preferredContentSize
@@ -120,6 +124,13 @@ final class StatusController: NSObject, NSPopoverDelegate {
         popover.behavior = .transient
         popover.animates = false
         popover.delegate = self
+        if CommandLine.arguments.contains("--debug-status-events") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                if let b = it.button, let w = b.window {
+                    appLog("status diagnostic: button=\(b.frame) enabled=\(b.isEnabled) hidden=\(b.isHidden) window=\(w.windowNumber) frame=\(w.frame) visible=\(w.isVisible) ignoresMouse=\(w.ignoresMouseEvents) level=\(w.level.rawValue)")
+                }
+            }
+        }
         // Debug: --debug-status-click "t1,t2,..." calls the status button's performClick at those seconds (no real mouse).
         let a = CommandLine.arguments
         if let i = a.firstIndex(of: "--debug-mouse-status"), i + 1 < a.count {

@@ -12,17 +12,29 @@ That is the end of the sample.
 """
 
 @main
-struct ReadAloudApp: App {
-    @StateObject private var speaker: Speaker
+enum ReadAloudMain {
+    static func main() {
+        MainActor.assumeIsolated {
+            let app = NSApplication.shared
+            let delegate = ReadAloudAppDelegate()
+            app.delegate = delegate
+            app.setActivationPolicy(.accessory)
+            withExtendedLifetime(delegate) { app.run() }
+        }
+    }
+}
 
-    init() {
+final class ReadAloudAppDelegate: NSObject, NSApplicationDelegate {
+    private var speaker: Speaker?
+
+    override init() {
+        super.init()
         _ = OCRTextSource.runDebugIfRequested()   // exits the process when a debug arg is present; must run before UI
         _ = WindowPicker.runDebugIfRequested()    // likewise (--list-windows, --render-picker)
         let s = Speaker()
-        _speaker = StateObject(wrappedValue: s)
+        speaker = s
         let args = CommandLine.arguments
         StatusController.shared.speaker = s
-        DispatchQueue.main.async { StatusController.shared.install() }
         if !args.contains("--skip-cb") { ControlBarController.shared.attach(speaker: s) }
         if !args.contains("--skip-cj") { ClickJump.shared.attach(speaker: s) }
         MenuBarIcon.shared.attach(speaker: s)
@@ -194,10 +206,8 @@ struct ReadAloudApp: App {
         }
     }
 
-    var body: some Scene {
-        // The status item and popover are owned by StatusController (AppKit). MenuBarExtra(.window) loses track of its
-        // window when it is ordered out behind SwiftUI's back, after which clicks on the icon do nothing.
-        Settings { EmptyView() }
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        StatusController.shared.install()
     }
 }
 
