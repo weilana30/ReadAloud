@@ -60,7 +60,7 @@ extension Reader {
             attempt += 1
             guard let t = currentWindow(t0) else { fetchIssue = "Window closed"; return nil }
             let fp0 = await settledFingerprint(t, source: attempt == 1 ? source : (best?.chunk.source ?? source))
-            if let c = await fetchChunk(t) {
+            if let c = await fetchChunk(t, words: false) {
                 let fp1 = await fingerprint(t, source: c.source)
                 let words = c.paras.reduce(0) { $0 + $1.split(whereSeparator: \.isWhitespace).count }
                 let moved = changed(fp0, fp1) && !stable(fp0, fp1)

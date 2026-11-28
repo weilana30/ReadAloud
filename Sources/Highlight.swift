@@ -55,6 +55,7 @@ final class Highlight: ObservableObject {
                 self.ctx?.map = m
                 self.view?.setScrollShift(0); self.shiftDy = 0
                 appLog("hl map #\(id): \(m.exactCount)/\(m.words.count) words with exact boxes")
+                Reader.shared.highlightMapped(id: id, exact: m.exactCount, total: m.words.count)
                 self.refresh()
             }
         }

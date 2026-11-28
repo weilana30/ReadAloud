@@ -23,7 +23,7 @@ struct ChunkMeta {
 typealias QItem = (text: String, para: Int, frame: CGRect?, partial: Bool)
 
 /// `words`/`win`: on-screen word boxes (or AX elements) and the window frame they were captured in, for word highlighting.
-struct Chunk { var paras: [String]; var frames: [CGRect?]; var source: String; var words: [SourceWord] = []; var win: CGRect = .zero; var follow: FollowInfo? }
+struct Chunk { var paras: [String]; var frames: [CGRect?]; var source: String; var words: [SourceWord] = []; var win: CGRect = .zero; var follow: FollowInfo?; var raw: String? = nil }
 /// A chunk read from a scrolling web page ("follow along" mode): the page's AXWebArea (its y is the scroll position), the visible rectangle,
 /// and where this chunk ended in the page's paragraph list (the next fetch continues after it).
 struct FollowInfo { let web: AXUIElement; let viewport: CGRect; var last: (norm: String, index: Int)? }
@@ -32,6 +32,7 @@ struct Fingerprint { var pixels: [UInt8]?; var text: String? }
 /// The reading engine: picks a text source per window, keeps the Speaker queue fed across pages, and follows the user.
 final class Reader: ObservableObject {
     static let shared = Reader()
+    private init() { ReaderProbe.startIfRequested() }
     /// Apps that turn pages with the right-arrow key (and show a page number).
     static let bookIDs: Set<String> = ["com.amazon.Lassen", "com.apple.iBooksX"]
     /// Targets for which "Turn pages automatically" applies: books plus Preview (PDFs).
@@ -64,6 +65,9 @@ final class Reader: ObservableObject {
     var advanceOnAppend = false
     var turnAt = Date()
     var lastSource = "ax"
+    var lastStarted: Int?                // queue index of the sentence that started last
+    var hlLagStart: Date?, hlLagChunk = -1   // first sentence of a new page started speaking (for the highlight lag log)
+    var lastStartedChunk = 0
     /// Page-change detection is ignored (a) while our own turn is in flight and not yet settled, (b) until this time after it settled.
     var suppressUntil = Date.distantPast
     var turnSettled = false      // our own page turn has been seen on screen and held still; lastFP is the settled fingerprint
@@ -130,7 +134,7 @@ final class Reader: ObservableObject {
 
     func cancel() {
         gen += 1; confirming = false; turnDeferred = false; target = nil; timer?.invalidate(); timer = nil; fetching = false; moving = false; holding = false; advanceOnAppend = false
-        readingApp = nil; pageNo = nil; isBookLike = false; Highlight.shared.clear()
+        readingApp = nil; pageNo = nil; isBookLike = false; Highlight.shared.clear(); Reader.resetBook(); lastStarted = nil
         followMode = false; followLast = nil; Reader.followWeb = nil; fs.reset()
     }
 
@@ -160,7 +164,7 @@ final class Reader: ObservableObject {
         speaker?.warmUp()
         speaker?.statusMessage = "Reading \(t0.appName)…"
         Task.detached {
-            guard let t = Reader.currentWindow(t0), let c = await Reader.fetchChunk(t) else {
+            guard let t = Reader.currentWindow(t0), let c = await Reader.fetchChunk(t, words: false) else {
                 let why = Reader.fetchIssue
                 DispatchQueue.main.async { if g == self.gen { self.target = nil; self.fail(why); appLog("read: \(why) (\(t0.appName))") } }
                 return
@@ -196,6 +200,7 @@ final class Reader: ObservableObject {
         lastSel = Reader.axSelection(pid: t.pid)
         appLog("reading \(t.appName) '\(t.title ?? "")' source=\(c.source) chunk=1 sentences=\(items.count)")
         speaker.play(); ControlBarController.shared.show()
+        if c.source == "axbook", c.words.isEmpty, let raw = c.raw { loadBookWords(chunk: chunkNo, raw: raw) }
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { [weak self] _ in self?.tick() }
         scheduleLookahead()
@@ -269,6 +274,8 @@ final class Reader: ObservableObject {
         speaker.voiceRestartIndex = nil
         if restart { SelfTest.shared.voiceRestart() } else { SelfTest.shared.record(text) }
         appLog("spoken #\(i)\(restart ? " (restarted after voice switch)" : "") src=\(m.source) chunk=\(m.chunk)\(m.partial ? " (split)" : ""): \(text.prefix(70))")
+        lastStarted = i
+        if m.chunk != lastStartedChunk { lastStartedChunk = m.chunk; hlLagStart = Date(); hlLagChunk = m.chunk }
         UserDefaults.standard.set(["s": text, "i": i], forKey: posKey(t))
         if followMode || (!fetching && m.chunk == onScreenChunk) {   // a scrolling page keeps all fetched text on screen (live AX frames)
             Highlight.shared.begin(id: i, sentence: text, words: m.words, win: m.win, windowID: t.windowID, frame: m.frame, clip: m.clip)
@@ -316,7 +323,7 @@ final class Reader: ObservableObject {
         fetching = true; turnAt = Date()
         TL.begin("turn"); speaker?.prepareForTurn()
         Highlight.shared.clear()
-        let g = gen, ocr = lastSource == "ocr", before = lastFP?.pixels, oldText = lastFP?.text
+        let g = gen, book = lastSource == "axbook", oldRaw = Reader.bookRaw, ocr = lastSource == "ocr", before = lastFP?.pixels, oldText = lastFP?.text
         let fake = ProcessInfo.processInfo.environment["READALOUD_FAKE_PAGES"] != nil
         let alive: () -> Bool = { DispatchQueue.main.sync { g == self.gen } }   // only called off the main thread
         turnSettled = false; suppressUntil = .distantFuture
@@ -333,6 +340,7 @@ final class Reader: ObservableObject {
                 let fp = Fingerprint(pixels: nil, text: "fake\(Reader.fakeIndex)")
                 DispatchQueue.main.async { if g == self.gen { self.lastFP = fp; self.turnSettled = true; self.suppressUntil = Date().addingTimeInterval(0.3) } }
             }
+            else if book { path = await self.turnBook(t, old: oldRaw, g: g) }
             else if ocr {
                 var r = await Reader.turnOCRPage(t, before: before)
                 // The window cannot be captured (covered / other Space / minimized): keep holding here, without stopping or ending, and look
@@ -355,13 +363,13 @@ final class Reader: ObservableObject {
                 }
             }
             else { Reader.postKey(Reader.pageKey(t), pid: t.pid); TL.mark("key"); try? await Task.sleep(nanoseconds: Fast.on ? 120_000_000 : 200_000_000); TL.mark("changed"); path = "ax-key" }
-            var c = await Reader.fetchChunk(t, early: early)
+            var c = await Reader.fetchChunk(t, early: early, words: false)
             // Window not capturable / blank right now: hold (the end of the document is not declared) and retry until it can be read.
             var retried = false
             while c == nil, Reader.fetchTransient, alive(), Reader.currentWindow(t0) != nil {
                 if !retried { retried = true; appLog("page text: window cannot be captured right now (\(Reader.fetchIssue)); retrying every 1.5 s"); DispatchQueue.main.async { if g == self.gen { self.speaker?.notice = "Window not visible — waiting" } } }
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
-                c = await Reader.fetchChunk(t, early: early)
+                c = await Reader.fetchChunk(t, early: early, words: false)
             }
             if retried { DispatchQueue.main.async { if g == self.gen { self.speaker?.notice = nil } } }
             guard alive() else { return }
@@ -372,7 +380,7 @@ final class Reader: ObservableObject {
             }
             TL.mark("text")
             let final = c
-            var axFP = (final?.source == "ax") ? final.map { Reader.axFingerprint($0) } : nil
+            var axFP = (final?.source == "ax" || final?.source == "axbook") ? final.map { Reader.axFingerprint($0) } : nil
             var oldFP: Fingerprint?
             if !Fast.on { oldFP = await Reader.fingerprint(t, source: final?.source ?? "ocr"); axFP = oldFP.flatMap { $0.pixels == nil ? $0 : nil } }   // baseline: fingerprint before queuing
             let axFPf = axFP, oldFPf = oldFP
@@ -407,6 +415,7 @@ final class Reader: ObservableObject {
         advanceOnAppend = false
         TL.expect(old)
         verifyLookahead(r.items)
+        if c.source == "axbook", c.words.isEmpty, let raw = c.raw { loadBookWords(chunk: chunkNo, raw: raw) }
         speaker.append(items: r.items.map { SpeakItem(text: $0.text, paragraph: $0.para) })
         if adv && speaker.isSpeaking && speaker.currentIndex < old { speaker.jump(to: old) }   // skip pressed while the page was already loading
         appLog("chunk \(chunkNo) src=\(c.source) path=\(path): +\(r.items.count) sentences, deduped \(r.dropped), \(Int(Date().timeIntervalSince(turnAt) * 1000)) ms after turn request")

@@ -39,7 +39,7 @@ extension Reader {
     /// Why the last fetchChunk returned nil (a user-facing message); only meaningful right after a nil result.
     static var fetchIssue = "Nothing to read here"
     /// `early` (OCR only) receives the first complete sentences of the page as soon as a fast top-band pass has read them.
-    static func fetchChunk(_ t: ReadTarget, early: (([String]) -> Void)? = nil, followAfter: (norm: String, index: Int)? = nil) async -> Chunk? {
+    static func fetchChunk(_ t: ReadTarget, early: (([String]) -> Void)? = nil, followAfter: (norm: String, index: Int)? = nil, words wantWords: Bool = true) async -> Chunk? {
         fetchIssue = "Nothing to read here"; fetchTransient = false
         // Test hook: READALOUD_FAKE_PAGES=<dir> serves 1.txt, 2.txt, ... (one per fetch) when real page-turn keys cannot be posted.
         // READALOUD_FAKE_DELAY_MS simulates OCR time per fetch; READALOUD_FAKE_SOURCE=ocr reports the pages as OCR'd (with a top-band early result).
@@ -68,6 +68,15 @@ extension Reader {
             case .notWeb: break
             }
         }
+        // Books (Kindle): exact text from Accessibility; word boxes from OCR (awaited here only when the caller needs them right now).
+        if ProcessInfo.processInfo.environment["READALOUD_FORCE_OCR"] == nil, let snap = bookSnapshot(t) {
+            bookRaw = snap.raw
+            var c = bookChunk(snap.raw, t)
+            if wantWords, CGPreflightScreenCaptureAccess(),
+               let w = await ocrBookWords(t, raw: snap.raw, tries: 3, delay: 200_000_000, alive: { true }, early: nil) { c.words = w }
+            return c
+        }
+        resetBook()
         let ax = ProcessInfo.processInfo.environment["READALOUD_FORCE_OCR"] != nil ? [] : AXTextSource.visibleText(pid: t.pid, windowTitle: t.title, windowFrame: t.frame)   // env: test hook
         if ax.reduce(0, { $0 + $1.text.split(whereSeparator: \.isWhitespace).count }) >= 40 {
             return Chunk(paras: ax.map(\.text), frames: ax.map { $0.frame }, source: "ax", words: AXTextSource.words(of: ax), win: t.frame)
@@ -163,6 +172,10 @@ extension Reader {
         if source == "ax", let w = followWeb {   // scrolling web page: the page's top edge is the position
             return Fingerprint(pixels: nil, text: AXWebContent.webY(w).map { "web\(Int($0))" } ?? "")
         }
+        if source == "axbook" {
+            if let el = bookEl, let s = AXTextSource.stringValue(el) { return bookFingerprint(s) }
+            return Fingerprint(pixels: nil, text: bookSnapshot(t).map { bookFingerprint($0.raw).text } ?? nil)
+        }
         if source == "ax" {
             let c = AXTextSource.visibleText(pid: t.pid, windowTitle: t.title, windowFrame: t.frame).first
             return Fingerprint(pixels: nil, text: c.map { "\($0.text.prefix(200))|\(Int($0.frame.minX)),\(Int($0.frame.minY))" } ?? "")
@@ -172,6 +185,7 @@ extension Reader {
 
     /// Fingerprint of an already fetched AX chunk (same format as fingerprint(), without walking the tree again).
     static func axFingerprint(_ c: Chunk) -> Fingerprint {
+        if let raw = c.raw { return bookFingerprint(raw) }
         if let w = c.follow?.web { return Fingerprint(pixels: nil, text: AXWebContent.webY(w).map { "web\($0 == 0 ? 0 : Int($0))" } ?? "") }
         if fakePages { return Fingerprint(pixels: nil, text: "fake\(fakeIndex)") }
         return Fingerprint(pixels: nil, text: c.paras.first.map { "\($0.prefix(200))|\(Int(c.frames.first??.minX ?? 0)),\(Int(c.frames.first??.minY ?? 0))" } ?? "")
