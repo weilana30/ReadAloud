@@ -47,7 +47,9 @@ enum WordMapper {
 
     /// For each token, the indices of the source words it covers (empty = no match). Sequential alignment on normalised text;
     /// a re-joined hyphenated word covers both pieces.
-    static func align(_ tokens: [WordToken], _ W: [SourceWord]) -> [[Int]] {
+    /// `from` is the expected start (word index): the anchor is the first match at or after it, else the match nearest to it
+    /// (never simply the first on the page, which is wrong when the same phrase occurs earlier).
+    static func align(_ tokens: [WordToken], _ W: [SourceWord], from: Int = 0) -> [[Int]] {
         var out = [[Int]](repeating: [], count: tokens.count)
         let real = tokens.indices.filter { !tokens[$0].norm.isEmpty }
         guard !real.isEmpty, !W.isEmpty else { return out }
@@ -56,11 +58,13 @@ enum WordMapper {
         outer: for a in 0..<min(8, real.count) {
             let need = min(3, real.count - a)
             var best = 0, bestP = -1
-            for p in 0..<W.count {
+            let hint = min(max(from, 0), W.count)
+            // Forward from the hint first (a full match ends the search), then backwards from it, nearest first.
+            for p in Array(hint..<W.count) + Array((0..<hint).reversed()) {
                 var sc = 0
                 for k in 0..<min(4, real.count - a) where p + k < W.count && W[p + k].norm == tokens[real[a + k]].norm { sc += 1 }
                 if sc > best { best = sc; bestP = p }
-                if sc == min(4, real.count - a) { break }
+                if sc == min(4, real.count - a) && p >= hint { break }
             }
             if best >= need && bestP >= 0 { start = (a, bestP); break outer }
         }
@@ -79,9 +83,9 @@ enum WordMapper {
     }
 
     /// Builds the map for one sentence. May call Accessibility (slow): run off the main thread.
-    static func build(sentence: String, words: [SourceWord], fallbackFrame: CGRect?) -> SentenceMap {
+    static func build(sentence: String, words: [SourceWord], fallbackFrame: CGRect?, from: Int = 0) -> SentenceMap {
         let toks = tokenize(sentence)
-        let al = align(toks, words)
+        let al = align(toks, words, from: from)
         var boxes: [WordBox] = [], exact = 0
         var usedFallback: [CGRect] = []
         var live: [CFHashCode: CGRect] = [:]   // current element frames: scrolling pages move their elements, so the captured frames go stale
@@ -129,5 +133,18 @@ enum WordMapper {
         guard AXValueGetValue(o as! AXValue, .cgRect, &r), r.width > 1, r.height > 1, r.height < 120 else { return nil }
         if let f = live ?? w.fallback, !f.insetBy(dx: -6, dy: -6).contains(r) { return nil }
         return r
+    }
+}
+
+extension WordMapper {
+    /// Hidden check (`--selftest-align`): sentences repeated earlier on the page must map to their own copy, not the first.
+    static func selfTestRepeats() -> Bool {
+        let page = ["Go for a walk in the morning.", "Birds sing in the morning.", "Tea is nice.", "Go for a walk in the morning.", "Birds sing in the morning."]
+        let words = page.flatMap { sourceWords($0) }
+        let starts = Reader.sentenceStarts(page, words: words)
+        let want = [0, 7, 12, 15, 22]
+        let ok = starts == want
+        appLog("selftest-align: starts=\(starts) expected=\(want) -> \(ok ? "PASS" : "FAIL")")
+        return ok
     }
 }

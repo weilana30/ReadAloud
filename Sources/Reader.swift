@@ -18,6 +18,7 @@ struct ChunkMeta {
     var lastLoc: Int?            // UTF-16 offset of the final word inside `text`
     var lastWord = ""
     var para = 0                 // paragraph number (queue-wide), for fetching ahead
+    var wordStart = 0            // index in `words` where this sentence begins (sequential alignment; disambiguates repeats)
     var clip: CGRect?            // visible part of a scrolling page (highlight is drawn inside it only)
 }
 typealias QItem = (text: String, para: Int, frame: CGRect?, partial: Bool)
@@ -185,15 +186,16 @@ final class Reader: ObservableObject {
         guard !items.isEmpty else { fail("Nothing to read here"); return }
         readingApp = t.appName; pageNo = Reader.bookIDs.contains(t.bundleID ?? "") ? 1 : nil
         isBookLike = Reader.pagedIDs.contains(t.bundleID ?? "") || followMode; holding = false
+        var starts = Reader.sentenceStarts(items.map(\.text), words: c.words)
         if let w = startWord, let k = Reader.sentenceOfWord(w, texts: items.map(\.text), words: c.words), k > 0 {
             appLog("jump: starting at sentence \(k) of visible text")
-            items.removeFirst(k)
+            items.removeFirst(k); starts.removeFirst(k)
         } else if startWord == nil, useSaved, let saved = UserDefaults.standard.dictionary(forKey: posKey(t)), let s = saved["s"] as? String,
            let i = items.firstIndex(where: { Reader.norm($0.text) == Reader.norm(s) }), i > 0 {
             appLog("resume: starting at saved sentence #\(i) of visible text")
-            items.removeFirst(i)
+            items.removeFirst(i); starts.removeFirst(i)
         }
-        meta = []; register(items, c)
+        meta = []; register(items, c, starts: starts)
         speaker.load(items: items.map { SpeakItem(text: $0.text, paragraph: $0.para) })
         speakerGen = speaker.loadGeneration
         ClickJump.shared.start()
@@ -206,11 +208,12 @@ final class Reader: ObservableObject {
         scheduleLookahead()
     }
 
-    func register(_ items: [QItem], _ c: Chunk) {
-        meta += items.map { it in
+    func register(_ items: [QItem], _ c: Chunk, starts: [Int]? = nil) {
+        let st = starts ?? Reader.sentenceStarts(items.map(\.text), words: c.words)
+        meta += items.enumerated().map { (n, it) in
             let last = WordMapper.tokenize(it.text).last { !$0.norm.isEmpty }
             return ChunkMeta(norm: Reader.norm(it.text), source: c.source, chunk: chunkNo, frame: it.frame, words: c.words, win: c.win,
-                             text: it.text, partial: it.partial, lastLoc: last?.range.location, lastWord: last?.text ?? "", para: it.para, clip: c.follow?.viewport)
+                             text: it.text, partial: it.partial, lastLoc: last?.range.location, lastWord: last?.text ?? "", para: it.para, wordStart: st[n], clip: c.follow?.viewport)
         }
     }
 
@@ -278,7 +281,7 @@ final class Reader: ObservableObject {
         if m.chunk != lastStartedChunk { lastStartedChunk = m.chunk; hlLagStart = Date(); hlLagChunk = m.chunk }
         UserDefaults.standard.set(["s": text, "i": i], forKey: posKey(t))
         if followMode || (!fetching && m.chunk == onScreenChunk) {   // a scrolling page keeps all fetched text on screen (live AX frames)
-            Highlight.shared.begin(id: i, sentence: text, words: m.words, win: m.win, windowID: t.windowID, frame: m.frame, clip: m.clip)
+            Highlight.shared.begin(id: i, sentence: text, words: m.words, win: m.win, windowID: t.windowID, frame: m.frame, clip: m.clip, wordStart: m.wordStart)
         } else { Highlight.shared.clear() }   // page is being turned / content on screen is not this sentence's page
         if followMode, autoTurnPages, !fetching, !ended, !holding, let lastPara = meta.last?.para, lastPara - m.para <= 2 { prefetchFollow("within 2 paragraphs of the end") }
     }
