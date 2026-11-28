@@ -38,6 +38,7 @@ final class ReadAloudAppDelegate: NSObject, NSApplicationDelegate {
         if !args.contains("--skip-cb") { ControlBarController.shared.attach(speaker: s) }
         if !args.contains("--skip-cj") { ClickJump.shared.attach(speaker: s) }
         MenuBarIcon.shared.attach(speaker: s)
+        KeepAwake.shared.attach(s)
         if !args.contains("--skip-hl") { Highlight.shared.attach(speaker: s) }
         if !args.contains("--skip-ax") { AXTextSource.startTracking() }
         Reader.shared.speaker = s

@@ -290,6 +290,7 @@ struct PopoverView: View {
                 Menu {
                     Toggle("Highlight words", isOn: Binding(get: { highlight.enabled }, set: { highlight.enabled = $0 }))
                     Toggle("Show orb", isOn: Binding(get: { ControlBarController.shared.enabled }, set: { ControlBarController.shared.enabled = $0 }))
+                    Toggle("Keep Mac awake while reading", isOn: Binding(get: { KeepAwake.shared.enabled }, set: { KeepAwake.shared.enabled = $0 }))
                     Toggle("Launch at login", isOn: Binding(get: { loginOn }, set: { setLogin($0) }))
                     Button("Get more natural voices…", action: Self.openVoiceSettings)
                     Divider()
