@@ -103,18 +103,20 @@ private struct PrimaryButton: View {
     let action: () -> Void
     @State private var hover = false
     var body: some View {
-        HStack(spacing: 7) {
-            Image(systemName: symbol).font(.system(size: 15, weight: .semibold))
-            Text(title).font(.system(size: 13, weight: .semibold))
+        Button(action: action) {
+            HStack(spacing: 7) {
+                Image(systemName: symbol).font(.system(size: 15, weight: .semibold))
+                Text(title).font(.system(size: 13, weight: .semibold))
+            }
+            .foregroundStyle(prominent ? Color.white : Color.accentColor)
+            .frame(maxWidth: .infinity).frame(height: 36)
+            .background(RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(prominent ? Color.accentColor.opacity(hover ? 0.85 : 1) : Color.accentColor.opacity(hover ? 0.2 : 0.12)))
+            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
         }
-        .foregroundStyle(prominent ? Color.white : Color.accentColor)
-        .frame(maxWidth: .infinity).frame(height: 36)
-        .background(RoundedRectangle(cornerRadius: 9, style: .continuous)
-            .fill(prominent ? Color.accentColor.opacity(hover ? 0.85 : 1) : Color.accentColor.opacity(hover ? 0.2 : 0.12)))
-        .contentShape(Rectangle())
+        .buttonStyle(.plain)
         .onHover { h in withAnimation(uiAnimation()) { hover = h } }
-        .onTapGesture(perform: action)
-        .accessibilityElement(children: .combine).accessibilityAddTraits(.isButton)
+        .accessibilityLabel(title)
     }
 }
 
@@ -194,6 +196,7 @@ struct PopoverView: View {
 
     private func start() {
         // Close the popover first so the window picker (and the target window) are not covered by it.
+        appLog("start reading: button clicked")
         NSApp.keyWindow?.orderOut(nil)
         speaker.warmUp()      // load the selected MLX/Kokoro engine while the window picker is open
         Reader.shared.readWindowPicker()

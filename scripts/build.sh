@@ -32,6 +32,9 @@ swiftc -O -parse-as-library -target arm64-apple-macos14.0 \
 
 SIGN_ID="-"
 if security find-identity -p codesigning | grep -q "\"$SIGN_NAME\""; then SIGN_ID="$SIGN_NAME"; fi
+if [ "$SIGN_ID" = "-" ]; then
+  echo "Warning: no '$SIGN_NAME' certificate found; this ad-hoc build may lose Screen Recording and Accessibility grants after rebuilds. See README.md: Keep permissions across rebuilds."
+fi
 
 if [ ${#KOKORO_FLAGS[@]} -gt 0 ]; then
   mkdir -p "$CONTENTS/Frameworks" "$CONTENTS/Resources/kokoro"

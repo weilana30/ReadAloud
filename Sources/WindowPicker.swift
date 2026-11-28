@@ -52,7 +52,13 @@ struct PickerItem: Identifiable {
 
 func loadItems() async -> [PickerItem] {
     let order = Dictionary(cgWindows().enumerated().map { ($1.windowID, $0) }, uniquingKeysWith: { a, _ in a })
-    guard let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true) else { return [] }
+    let content: SCShareableContent
+    do {
+        content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+    } catch {
+        appLog("window picker: failed to enumerate shareable windows: \(error.localizedDescription)")
+        return []
+    }
     let me = ProcessInfo.processInfo.processIdentifier
     let items: [PickerItem] = content.windows.compactMap { w in
         guard w.isOnScreen, w.windowLayer == 0, w.frame.width >= 200, w.frame.height >= 150,
@@ -274,9 +280,14 @@ final class WindowPicker {
         DispatchQueue.main.async {
             if self.completion != nil { self.finish(nil) }
             self.completion = completion
+            appLog("window picker: loading windows")
             Task {
                 let items = await loadItems()
-                await MainActor.run { if self.completion != nil { self.showGrid(items) } }
+                await MainActor.run {
+                    guard self.completion != nil else { return }
+                    appLog("window picker: presenting \(items.count) windows")
+                    self.showGrid(items)
+                }
             }
         }
     }
@@ -360,7 +371,9 @@ final class WindowPicker {
 
     fileprivate func clickPick() {
         updateHover()
-        finish(hovered)
+        let picked = hovered
+        appLog(picked.map { "window picker: window clicked; selecting \($0.appName)" } ?? "window picker: click outside a window; dismissing")
+        finish(picked)
     }
 
     // MARK: Finish
@@ -372,15 +385,16 @@ final class WindowPicker {
     }
 
     fileprivate func finish(_ picked: PickedWindow?) {
-        guard let done = completion else { return }
+        let done = completion
         completion = nil
         closeGrid()
         overlays.forEach { $0.close() }; overlays = []
         hovered = nil
+        NSCursor.arrow.set()
         if let p = picked, let b = p.bundleID, let data = try? JSONEncoder().encode(p) {
             UserDefaults.standard.set(data, forKey: "lastPicked.\(b)")
         }
-        done(picked)
+        done?(picked)
     }
 
     // MARK: Last pick
