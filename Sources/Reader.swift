@@ -57,9 +57,13 @@ final class Reader: ObservableObject {
     var chunkNo = 0, paraCounter = 0, onScreenChunk = 1
     var fetching = false, ended = false, ticking = false
     var advanceOnAppend = false
-    private var turnAt = Date()
+    var turnAt = Date()
     var lastSource = "ax"
-    private var expectUntil = Date.distantPast
+    /// Page-change detection is ignored (a) while our own turn is in flight and not yet settled, (b) until this time after it settled.
+    var suppressUntil = Date.distantPast
+    var turnSettled = false      // our own page turn has been seen on screen and held still; lastFP is the settled fingerprint
+    var moving = false           // user moved the page: waiting for it to settle before re-reading from the top
+    var lastSelCheck = Date.distantPast
     var lastFP: Fingerprint?
     var lookahead: (chunk: Int, norms: [String])?   // AX text read from below the visible area before scrolling
     var speakerGen = -1
@@ -115,7 +119,7 @@ final class Reader: ObservableObject {
     }
 
     func cancel() {
-        gen += 1; target = nil; timer?.invalidate(); timer = nil; fetching = false; holding = false; advanceOnAppend = false
+        gen += 1; target = nil; timer?.invalidate(); timer = nil; fetching = false; moving = false; holding = false; advanceOnAppend = false
         readingApp = nil; pageNo = nil; isBookLike = false; Highlight.shared.clear()
     }
 
@@ -130,7 +134,7 @@ final class Reader: ObservableObject {
     func debugForceBook() { isBookLike = true }
 
     /// Surfaces a one-line problem in the popover status and the control bar caption.
-    private func fail(_ msg: String) {
+    func fail(_ msg: String) {
         speaker?.statusMessage = msg
         speaker?.notice = nil
         ControlBarController.shared.show()
@@ -158,6 +162,7 @@ final class Reader: ObservableObject {
     func begin(_ c: Chunk, fp: Fingerprint, useSaved: Bool, startWord: Int? = nil) {
         guard let speaker, let t = target else { return }
         meta = []; chunkNo = 1; onScreenChunk = 1; paraCounter = 0; ended = false; fetching = false; advanceOnAppend = false
+        moving = false; turnSettled = false; suppressUntil = Date().addingTimeInterval(0.3)
         lastSource = c.source; lastFP = fp
         var items = ingest(c, first: true).items
         guard !items.isEmpty else { fail("Nothing to read here"); return }
@@ -179,7 +184,7 @@ final class Reader: ObservableObject {
         appLog("reading \(t.appName) '\(t.title ?? "")' source=\(c.source) chunk=1 sentences=\(items.count)")
         speaker.play(); ControlBarController.shared.show()
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
+        timer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { [weak self] _ in self?.tick() }
         scheduleLookahead()
     }
 
@@ -297,7 +302,7 @@ final class Reader: ObservableObject {
         Highlight.shared.clear()
         let g = gen, ocr = lastSource == "ocr", before = lastFP?.pixels, oldText = lastFP?.text
         let fake = ProcessInfo.processInfo.environment["READALOUD_FAKE_PAGES"] != nil
-        expectUntil = Date().addingTimeInterval(10)
+        turnSettled = false; suppressUntil = .distantFuture
         let early: (([String]) -> Void)? = ocr && Fast.on ? { [weak self] s in DispatchQueue.main.async { if let self, g == self.gen { self.speaker?.speculate(s, urgent: true) } } } : nil
         Task.detached {
             guard let t = Reader.currentWindow(t0) else { DispatchQueue.main.async { self.windowGone() }; return }
@@ -305,8 +310,18 @@ final class Reader: ObservableObject {
             if !fake && !Reader.ensurePostEvent() {
                 DispatchQueue.main.async { if g == self.gen { self.speaker?.notice = "Turning pages needs Accessibility permission"; PermissionsModel.shared.refresh() } }
             }
-            if fake { path = "fake"; TL.mark("key"); TL.mark("changed") }
-            else if ocr { path = await Reader.turnOCRPage(t, before: before) }
+            if fake {
+                path = "fake"; TL.mark("key"); TL.mark("changed")
+                Reader.fakeIndex += 1   // the fake window turned its page by itself (ours: recognised below, unlike a manual change)
+                let fp = Fingerprint(pixels: nil, text: "fake\(Reader.fakeIndex)")
+                DispatchQueue.main.async { if g == self.gen { self.lastFP = fp; self.turnSettled = true; self.suppressUntil = Date().addingTimeInterval(0.3) } }
+            }
+            else if ocr {
+                let r = await Reader.turnOCRPage(t, before: before); path = r.path
+                if let px = r.settled {   // our own change has been seen and held still: from here on, any further change is the user's
+                    DispatchQueue.main.async { if g == self.gen { self.lastFP = Fingerprint(pixels: px, text: nil); self.turnSettled = true; self.suppressUntil = Date().addingTimeInterval(0.3) } }
+                }
+            }
             else { Reader.postKey(Reader.pageKey(t), pid: t.pid); TL.mark("key"); try? await Task.sleep(nanoseconds: Fast.on ? 120_000_000 : 200_000_000); TL.mark("changed"); path = "ax-key" }
             var c = await Reader.fetchChunk(t, early: early)
             // AX: the scroll may not have landed yet (same first text as before the key); look again a few times.
@@ -322,11 +337,12 @@ final class Reader: ObservableObject {
             let axFPf = axFP, oldFPf = oldFP
             DispatchQueue.main.async {
                 guard g == self.gen else { return }
-                self.fetching = false; self.expectUntil = Date().addingTimeInterval(2)
-                if let axFP = axFPf { self.lastFP = axFP }
+                self.fetching = false
+                if !self.turnSettled { self.suppressUntil = Date().addingTimeInterval(axFPf != nil ? 0.6 : 0.3) }   // AX: scroll animation tail
+                if !self.turnSettled, let axFP = axFPf { self.lastFP = axFP }
                 self.append(final, path: path)
-                if let oldFP = oldFPf, oldFP.pixels != nil { self.lastFP = oldFP }
-                if axFPf == nil, oldFPf == nil {   // thumbnail fingerprint is taken after the page is queued, off the critical path
+                if !self.turnSettled, let oldFP = oldFPf, oldFP.pixels != nil { self.lastFP = oldFP }
+                if !self.turnSettled, axFPf == nil, oldFPf == nil {   // thumbnail fingerprint is taken after the page is queued, off the critical path
                     Task.detached {
                         let fp = await Reader.fingerprint(t, source: "ocr")
                         DispatchQueue.main.async { if g == self.gen { self.lastFP = fp } }
@@ -369,29 +385,36 @@ final class Reader: ObservableObject {
 
     // MARK: Following the user, auto-pause
 
+    /// Our own page turn is ignored from the key press until it has been seen on screen and held still (3 s cap), plus a short tail.
+    var detectionAllowed: Bool {
+        if fetching && !turnSettled && Date().timeIntervalSince(turnAt) >= 3 { return true }
+        return Date() >= suppressUntil
+    }
+
     private func tick() {
-        guard let speaker, let t = target, !fetching, !ticking else { return }
+        guard let speaker, let t = target, !moving, !ticking else { return }
         if speaker.loadGeneration != speakerGen { cancel(); return }
-        guard Reader.currentWindow(t) != nil else { windowGone(); return }
-        guard holding || (speaker.isSpeaking && !speaker.isPaused) else { return }
-        if let sel = Reader.axSelection(pid: t.pid) {
-            if sel != lastSel {
-                lastSel = sel
-                appLog("user selected new text: jumping to selection (\(sel.count) chars)")
-                cancel(); speaker.load(text: sel); speaker.play(); return
-            }
-        } else { lastSel = nil }
-        guard Date() >= expectUntil else { return }
+        if !fetching, Reader.currentWindow(t) == nil { windowGone(); return }
+        guard holding || fetching || (speaker.isSpeaking && !speaker.isPaused) else { return }
+        if !fetching, Date().timeIntervalSince(lastSelCheck) >= 1 {   // AX selection query is synchronous: keep it at 1 Hz
+            lastSelCheck = Date()
+            if let sel = Reader.axSelection(pid: t.pid) {
+                if sel != lastSel {
+                    lastSel = sel
+                    appLog("user selected new text: jumping to selection (\(sel.count) chars)")
+                    cancel(); speaker.load(text: sel); speaker.play(); return
+                }
+            } else { lastSel = nil }
+        }
+        guard detectionAllowed else { return }
         ticking = true
-        let g = gen, src = lastSource, old = lastFP
+        let g = gen, src = lastSource
         Task.detached {
             let fp = await Reader.fingerprint(t, source: src)
             DispatchQueue.main.async {
                 self.ticking = false
-                guard g == self.gen, !self.fetching, Date() >= self.expectUntil, let old, Reader.changed(old, fp) else { return }
-                appLog("user moved position: restarting from top of visible text")
-                Highlight.shared.clear()
-                self.speaker?.stopAfterCurrentWord { if g == self.gen { self.start(t, useSaved: false) } }
+                guard g == self.gen, !self.moving, self.detectionAllowed, let old = self.lastFP, Reader.changed(old, fp) else { return }
+                self.userMoved(t)
             }
         }
     }

@@ -7,6 +7,7 @@ final class SelfTest {
     static let shared = SelfTest()
     private(set) var active = false
     private var spoken: [String] = [], expected: [String] = []
+    private var segments: [(page: Int, at: Int)] = [(1, 0)]   // manual moves: page the fake window jumped to and spoken.count at that moment
     private var queueDone = false, docDone = false
     private var origVoice = "", origSpeed = 1.0, started = Date(), done = false
 
@@ -30,8 +31,8 @@ final class SelfTest {
     }
 
     /// Pages 1.txt, 2.txt, ... split into sentences; the leading sentences of a page that repeat the end of the text so far are dropped.
-    static func expectedSentences(_ dir: String) -> [String] {
-        var out: [String] = [], n = 1
+    static func expectedSentences(_ dir: String, from first: Int = 1) -> [String] {
+        var out: [String] = [], n = first
         while let txt = try? String(contentsOfFile: "\(dir)/\(n).txt") {
             let page = txt.components(separatedBy: "\n\n").filter { !$0.isEmpty }.flatMap { Speaker.split($0) }
             let q = out.suffix(60).map(Reader.norm), p = page.map(Reader.norm)
@@ -44,17 +45,37 @@ final class SelfTest {
 
     private var voiceRestarts = 0
     func voiceRestart() { if active { voiceRestarts += 1; queueDone = false } }
-    func record(_ sentence: String) { if active { spoken.append(sentence); queueDone = false } }
+    func record(_ sentence: String) {
+        guard active else { return }
+        spoken.append(sentence); queueDone = false
+        if spoken.count == 1 { scheduleManualMoves() }
+    }
+    func userMoved() { if active { segments.append((Reader.fakeIndex, spoken.count)); queueDone = false } }
+
+    /// READALOUD_FAKE_MANUAL="3@2.5,2@14": N seconds after the first sentence is spoken, the fake window switches to that page without our key.
+    /// READALOUD_FAKE_BLANK=<n>: the first n captures after each such move are blank (retry test).
+    private func scheduleManualMoves() {
+        let env = ProcessInfo.processInfo.environment
+        guard let spec = env["READALOUD_FAKE_MANUAL"] else { return }
+        for step in spec.split(separator: ",") {
+            let a = step.split(separator: "@")
+            guard a.count == 2, let page = Int(a[0]), let at = Double(a[1]) else { continue }
+            DispatchQueue.main.asyncAfter(deadline: .now() + at) {
+                Reader.fakeIndex = page; Reader.fakeBlankLeft = Int(env["READALOUD_FAKE_BLANK"] ?? "") ?? 0
+                appLog("selftest: fake manual page change -> page \(page)")
+            }
+        }
+    }
     /// Done once the queue has run dry AFTER the reader declared the document finished (the two events arrive in either order).
     func queueEnded(documentEnded: Bool) { if active { queueDone = true; if documentEnded { finish(why: "end") } } }
     func documentEnded() { if active { docDone = true; if queueDone { finish(why: "end") } } }
 
-    private func finish(why: String) {
-        guard active, !done else { return }
-        done = true
+    private var dir: String { ProcessInfo.processInfo.environment["READALOUD_FAKE_PAGES"] ?? "" }
+
+    /// Greedy in-order walk: anything expected but not matched next is "missing", anything spoken that does not match is "extra/repeated".
+    private static func compare(_ expected: [String], _ spoken: [String]) -> [String] {
         let e = expected.map(Reader.norm), s = spoken.map(Reader.norm)
         var problems: [String] = []
-        // Greedy in-order walk: anything expected but not matched next is "missing", anything spoken that does not match is "extra/repeated".
         var i = 0, j = 0
         while i < e.count || j < s.count {
             if i < e.count, j < s.count, e[i] == s[j] { i += 1; j += 1; continue }
@@ -62,9 +83,24 @@ final class SelfTest {
             if i < e.count { problems.append("missing: \"\(expected[i].prefix(50))\""); i += 1; continue }
             j += 1
         }
+        return problems
+    }
+
+    private func finish(why: String) {
+        guard active, !done else { return }
+        done = true
+        var problems: [String] = []
+        // Each manual move starts a new segment that must begin at its page's first sentence; earlier segments only need to be a correct prefix.
+        for (k, seg) in segments.enumerated() {
+            let end = k + 1 < segments.count ? segments[k + 1].at : spoken.count
+            let sp = Array(spoken[seg.at..<max(seg.at, end)])
+            var ex = k == 0 && segments.count == 1 ? expected : Self.expectedSentences(dir, from: seg.page)
+            if k + 1 < segments.count { ex = Array(ex.prefix(sp.count)) }
+            problems += Self.compare(ex, sp)
+        }
         if why == "timeout" { problems.append("timed out before the end of the document") }
         let ok = problems.isEmpty
-        appLog("selftest: \(ok ? "PASS" : "FAIL") (\(why)) voiceRestarts=\(voiceRestarts) spoken=\(spoken.count) expected=\(expected.count) in \(Int(Date().timeIntervalSince(started))) s" + (ok ? "" : "\n  " + problems.joined(separator: "\n  ")))
+        appLog("selftest: \(ok ? "PASS" : "FAIL") (\(why)) moves=\(segments.count - 1) voiceRestarts=\(voiceRestarts) spoken=\(spoken.count) expected=\(expected.count) in \(Int(Date().timeIntervalSince(started))) s" + (ok ? "" : "\n  " + problems.joined(separator: "\n  ")))
         if let v = Optional(origVoice), !v.isEmpty { Reader.shared.speaker?.voiceID = v }
         Reader.shared.speaker?.speed = origSpeed
         Reader.shared.speaker?.stop()

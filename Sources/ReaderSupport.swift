@@ -29,7 +29,8 @@ extension Reader {
     }
 
     /// AX first; if it yields fewer than ~40 words, OCR the window.
-    static var fakeIndex = 0
+    static var fakeIndex = 1   // the fake window's current page (1-based); our own turn increments it, a READALOUD_FAKE_MANUAL change sets it
+    static var fakeBlankLeft = 0
     static var fakePages: Bool { ProcessInfo.processInfo.environment["READALOUD_FAKE_PAGES"] != nil }
     /// Why the last fetchChunk returned nil (a user-facing message); only meaningful right after a nil result.
     static var fetchIssue = "Nothing to read here"
@@ -40,7 +41,9 @@ extension Reader {
         // READALOUD_FAKE_DELAY_MS simulates OCR time per fetch; READALOUD_FAKE_SOURCE=ocr reports the pages as OCR'd (with a top-band early result).
         if let dir = ProcessInfo.processInfo.environment["READALOUD_FAKE_PAGES"] {
             let env = ProcessInfo.processInfo.environment
-            fakeIndex += 1
+            if fakeBlankLeft > 0 {   // READALOUD_FAKE_BLANK=<n>: the first n fetches after a manual move come back blank (retry test)
+                fakeBlankLeft -= 1; fetchIssue = "Capture is blank — this app may block screen capture"; return nil
+            }
             let txt = (try? String(contentsOfFile: "\(dir)/\(min(fakeIndex, 99)).txt")) ?? (try? String(contentsOfFile: "\(dir)/last.txt")) ?? ""
             let paras = txt.components(separatedBy: "\n\n").filter { !$0.isEmpty }
             let ms = Double(env["READALOUD_FAKE_DELAY_MS"] ?? "") ?? 0, ocr = env["READALOUD_FAKE_SOURCE"] == "ocr"
@@ -128,7 +131,7 @@ extension Reader {
     }
 
     static func fingerprint(_ t: ReadTarget, source: String) async -> Fingerprint {
-        if fakePages { return Fingerprint(pixels: nil, text: "fake") }   // test hook: the real window never changes, and must not look like the user moving
+        if fakePages { return Fingerprint(pixels: nil, text: "fake\(fakeIndex)") }   // test hook: the real window never changes, and must not look like the user moving
         if source == "ax" {
             let c = AXTextSource.visibleText(pid: t.pid, windowTitle: t.title, windowFrame: t.frame).first
             return Fingerprint(pixels: nil, text: c.map { "\($0.text.prefix(200))|\(Int($0.frame.minX)),\(Int($0.frame.minY))" } ?? "")
@@ -138,7 +141,7 @@ extension Reader {
 
     /// Fingerprint of an already fetched AX chunk (same format as fingerprint(), without walking the tree again).
     static func axFingerprint(_ c: Chunk) -> Fingerprint {
-        if fakePages { return Fingerprint(pixels: nil, text: "fake") }
+        if fakePages { return Fingerprint(pixels: nil, text: "fake\(fakeIndex)") }
         return Fingerprint(pixels: nil, text: c.paras.first.map { "\($0.prefix(200))|\(Int(c.frames.first??.minX ?? 0)),\(Int(c.frames.first??.minY ?? 0))" } ?? "")
     }
 
@@ -176,35 +179,36 @@ extension Reader {
     }
 
     /// Polls a tiny fingerprint every ~50 ms until the image changed and then held still for one more poll (page animation done).
-    private static func waitForChange(_ t: ReadTarget, from before: [UInt8]?, timeout: Double) async -> Bool {
+    private static func waitForChange(_ t: ReadTarget, from before: [UInt8]?, timeout: Double) async -> (ok: Bool, settled: [UInt8]?) {
         let end = Date().addingTimeInterval(timeout)
         var changed: [UInt8]?
         while Date() < end {
             try? await Task.sleep(nanoseconds: Fast.on ? 50_000_000 : 150_000_000)
             guard let now = await thumb(t.windowID), let before else { continue }
             if let prev = changed {
-                if !Fast.on || diff(prev, now) < 1.5 { TL.mark("changed"); return true }
+                if !Fast.on || diff(prev, now) < 1.5 { TL.mark("changed"); return (true, now) }
                 changed = now
             } else if diff(before, now) > 3 { changed = now }
         }
-        return changed != nil
+        return (changed != nil, nil)
     }
 
     /// Turns the page of an OCR'd window and waits for the image to change; returns which path worked.
-    static func turnOCRPage(_ t: ReadTarget, before known: [UInt8]? = nil) async -> String {
+    static func turnOCRPage(_ t: ReadTarget, before known: [UInt8]? = nil) async -> (path: String, settled: [UInt8]?) {
         var before = known
         if before == nil { before = await thumb(t.windowID) }
         let key = pageKey(t)
         postKey(key, pid: t.pid); TL.mark("key")
-        if await waitForChange(t, from: before, timeout: 2.5) { appLog("page turn: background key worked"); return "bg-key" }
+        let w1 = await waitForChange(t, from: before, timeout: 2.5)
+        if w1.ok { appLog("page turn: background key worked"); return ("bg-key", w1.settled) }
         let prev = NSWorkspace.shared.frontmostApplication
         let app = NSRunningApplication(processIdentifier: t.pid)
         app?.activate(options: [])
         try? await Task.sleep(nanoseconds: 400_000_000)
         postKey(key, pid: t.pid)
-        let ok = await waitForChange(t, from: before, timeout: 2.5)
+        let w2 = await waitForChange(t, from: before, timeout: 2.5), ok = w2.ok
         if let prev, prev.processIdentifier != t.pid { prev.activate(options: []) }
         appLog("page turn: background key ignored; activate fallback \(ok ? "worked" : "also failed (end of document?)")")
-        return ok ? "activate" : "no-change"
+        return (ok ? "activate" : "no-change", w2.settled)
     }
 }
