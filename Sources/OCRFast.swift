@@ -14,7 +14,7 @@ extension OCRTextSource {
 
     private static func window(_ id: CGWindowID) async throws -> SCWindow {
         if let c = cached(), c.id == id, Date().timeIntervalSince(c.at) < 3 { return c.win }
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let content = try await OCRTextSource.timed(4) { try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) }
         guard let w = content.windows.first(where: { $0.windowID == id }) else { throw OCRError.windowNotFound("windowID \(id)") }
         setCached((id, w, Date()))
         return w
@@ -31,16 +31,10 @@ extension OCRTextSource {
         do {
             let w = try await window(windowID)
             let config = SCStreamConfiguration()
-            config.width = 64; config.height = 64; config.showsCursor = false
-            let img = try await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: w), configuration: config)
-            var px = [UInt8](repeating: 0, count: 1024)
-            let ok = px.withUnsafeMutableBytes { buf -> Bool in
-                guard let ctx = CGContext(data: buf.baseAddress, width: 32, height: 32, bitsPerComponent: 8, bytesPerRow: 32,
-                                          space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
-                ctx.interpolationQuality = .medium
-                ctx.draw(img, in: CGRect(x: 0, y: 0, width: 32, height: 32)); return true
-            }
-            return ok ? px : nil
+            config.width = 96; config.height = 96; config.showsCursor = false
+            let img = try await timed(2) { try await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: w), configuration: config) }
+            if OCRTextSource.isBlank(img) { return nil }   // an uncapturable window comes back black: unknown, not "changed"
+            return Reader.contentThumb(img)
         } catch { setCached(nil); return nil }
     }
 

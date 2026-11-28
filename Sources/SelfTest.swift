@@ -56,6 +56,13 @@ final class SelfTest {
     /// READALOUD_FAKE_BLANK=<n>: the first n captures after each such move are blank (retry test).
     private func scheduleManualMoves() {
         let env = ProcessInfo.processInfo.environment
+        // READALOUD_FAKE_UNCAPTURABLE="4@6,20@5": at second 4 the fake window cannot be captured for 6 s, again at 20 s for 5 s.
+        for step in (env["READALOUD_FAKE_UNCAPTURABLE"] ?? "").split(separator: ",") {
+            let a = step.split(separator: "@")
+            guard a.count == 2, let at = Double(a[0]), let dur = Double(a[1]) else { continue }
+            DispatchQueue.main.asyncAfter(deadline: .now() + at) { Reader.fakeDown = true; appLog("selftest: fake window uncapturable for \(dur) s") }
+            DispatchQueue.main.asyncAfter(deadline: .now() + at + dur) { Reader.fakeDown = false; appLog("selftest: fake window capturable again") }
+        }
         guard let spec = env["READALOUD_FAKE_MANUAL"] else { return }
         for step in spec.split(separator: ",") {
             let a = step.split(separator: "@")

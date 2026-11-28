@@ -69,6 +69,8 @@ final class Reader: ObservableObject {
     var turnSettled = false      // our own page turn has been seen on screen and held still; lastFP is the settled fingerprint
     var moving = false           // user moved the page: waiting for it to settle before re-reading from the top
     var lastSelCheck = Date.distantPast
+    var confirming = false, turnDeferred = false   // a suspected page change is being checked: an automatic page turn waits for the verdict
+    var suspectBackoff = Date.distantPast   // no new page check before this time (the window could not be read)
     var lastFP: Fingerprint?
     var lookahead: (chunk: Int, norms: [String])?   // AX text read from below the visible area before scrolling
     var speakerGen = -1
@@ -111,7 +113,7 @@ final class Reader: ObservableObject {
         let parts = spec.split(separator: ":", maxSplits: 1).map(String.init)
         let name = parts[0]
         guard let app = NSWorkspace.shared.runningApplications.first(where: { $0.localizedName == name }),
-              let t = Reader.windowForApp(pid: app.processIdentifier, name: name, bundle: app.bundleIdentifier, titleContains: parts.count > 1 ? parts[1] : nil) else {
+              let t = Reader.windowForApp(pid: app.processIdentifier, name: name, bundle: app.bundleIdentifier, titleContains: parts.count > 1 ? parts[1] : nil, anySpace: true) else {
             appLog("read-app: no window for \(name)"); return
         }
         start(t, useSaved: true)
@@ -127,7 +129,7 @@ final class Reader: ObservableObject {
     }
 
     func cancel() {
-        gen += 1; target = nil; timer?.invalidate(); timer = nil; fetching = false; moving = false; holding = false; advanceOnAppend = false
+        gen += 1; confirming = false; turnDeferred = false; target = nil; timer?.invalidate(); timer = nil; fetching = false; moving = false; holding = false; advanceOnAppend = false
         readingApp = nil; pageNo = nil; isBookLike = false; Highlight.shared.clear()
         followMode = false; followLast = nil; Reader.followWeb = nil; fs.reset()
     }
@@ -282,7 +284,8 @@ final class Reader: ObservableObject {
     }
 
     /// Turns the page (or, with auto-turn off on a book/PDF, holds at the end of the page).
-    private func requestTurn(_ why: String) {
+    func requestTurn(_ why: String) {
+        if confirming { turnDeferred = true; return }
         if autoTurnPages || !isBookLike { appLog(why); prefetch() }
         else { holding = true; appLog("auto-turn off: holding at end of page \(chunkNo) (\(why))") }
     }
@@ -315,6 +318,7 @@ final class Reader: ObservableObject {
         Highlight.shared.clear()
         let g = gen, ocr = lastSource == "ocr", before = lastFP?.pixels, oldText = lastFP?.text
         let fake = ProcessInfo.processInfo.environment["READALOUD_FAKE_PAGES"] != nil
+        let alive: () -> Bool = { DispatchQueue.main.sync { g == self.gen } }   // only called off the main thread
         turnSettled = false; suppressUntil = .distantFuture
         let early: (([String]) -> Void)? = ocr && Fast.on ? { [weak self] s in DispatchQueue.main.async { if let self, g == self.gen { self.speaker?.speculate(s, urgent: true) } } } : nil
         Task.detached {
@@ -330,13 +334,37 @@ final class Reader: ObservableObject {
                 DispatchQueue.main.async { if g == self.gen { self.lastFP = fp; self.turnSettled = true; self.suppressUntil = Date().addingTimeInterval(0.3) } }
             }
             else if ocr {
-                let r = await Reader.turnOCRPage(t, before: before); path = r.path
+                var r = await Reader.turnOCRPage(t, before: before)
+                // The window cannot be captured (covered / other Space / minimized): keep holding here, without stopping or ending, and look
+                // again every second. Once it can be seen, a changed picture means the key worked; an unchanged one gets the key again.
+                var waited = false
+                while r.path == "uncapturable" {
+                    if !waited { waited = true; DispatchQueue.main.async { if g == self.gen { self.speaker?.notice = "Window not visible — waiting" } } }
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    guard alive(), let t2 = Reader.currentWindow(t0) else { if alive() { DispatchQueue.main.async { self.windowGone() } }; return }
+                    guard let now = await Reader.thumb(t2.windowID) else { continue }
+                    if let b = before, Reader.diff(b, now) > 3 {
+                        try? await Task.sleep(nanoseconds: 400_000_000)
+                        r = ("bg-key", await Reader.thumb(t2.windowID) ?? now)
+                    } else { r = await Reader.turnOCRPage(t2, before: now) }
+                }
+                if waited { appLog("page turn: window capturable again"); DispatchQueue.main.async { if g == self.gen { self.speaker?.notice = nil } } }
+                path = r.path
                 if let px = r.settled {   // our own change has been seen and held still: from here on, any further change is the user's
                     DispatchQueue.main.async { if g == self.gen { self.lastFP = Fingerprint(pixels: px, text: nil); self.turnSettled = true; self.suppressUntil = Date().addingTimeInterval(0.3) } }
                 }
             }
             else { Reader.postKey(Reader.pageKey(t), pid: t.pid); TL.mark("key"); try? await Task.sleep(nanoseconds: Fast.on ? 120_000_000 : 200_000_000); TL.mark("changed"); path = "ax-key" }
             var c = await Reader.fetchChunk(t, early: early)
+            // Window not capturable / blank right now: hold (the end of the document is not declared) and retry until it can be read.
+            var retried = false
+            while c == nil, Reader.fetchTransient, alive(), Reader.currentWindow(t0) != nil {
+                if !retried { retried = true; appLog("page text: window cannot be captured right now (\(Reader.fetchIssue)); retrying every 1.5 s"); DispatchQueue.main.async { if g == self.gen { self.speaker?.notice = "Window not visible — waiting" } } }
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                c = await Reader.fetchChunk(t, early: early)
+            }
+            if retried { DispatchQueue.main.async { if g == self.gen { self.speaker?.notice = nil } } }
+            guard alive() else { return }
             // AX: the scroll may not have landed yet (same first text as before the key); look again a few times.
             var tries = 0
             while Fast.on, !fake, path == "ax-key", let c0 = c, c0.source == "ax", Reader.axFingerprint(c0).text == oldText, tries < 4 {
@@ -421,7 +449,7 @@ final class Reader: ObservableObject {
             } else { lastSel = nil }
         }
         if followMode { followStep(t); return }
-        guard detectionAllowed else { return }
+        guard detectionAllowed, Date() >= suspectBackoff else { return }
         ticking = true
         let g = gen, src = lastSource
         Task.detached {
@@ -429,7 +457,8 @@ final class Reader: ObservableObject {
             DispatchQueue.main.async {
                 self.ticking = false
                 guard g == self.gen, !self.moving, self.detectionAllowed, let old = self.lastFP, Reader.changed(old, fp) else { return }
-                self.userMoved(t)
+                if Reader.isUnknown(fp) { return }
+                self.confirmMove(t, fp: fp)
             }
         }
     }

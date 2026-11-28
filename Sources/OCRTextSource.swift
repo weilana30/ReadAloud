@@ -39,11 +39,21 @@ enum OCRTextSource {
     // MARK: Capture
 
     static func capture(windowID: CGWindowID) async throws -> CGImage {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let content = try await OCRTextSource.timed(4) { try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) }
         guard let window = content.windows.first(where: { $0.windowID == windowID }) else {
             throw OCRError.windowNotFound("windowID \(windowID)")
         }
         return try await capture(window: window)
+    }
+
+    /// Runs `op`, giving up after `secs`: ScreenCaptureKit can wait forever on a window that is not being composited (other Space, minimized).
+    private final class Once { let l = NSLock(); var done = false; func first() -> Bool { l.lock(); defer { l.unlock() }; if done { return false }; done = true; return true } }
+    static func timed<T>(_ secs: Double, _ op: @escaping () async throws -> T) async throws -> T {
+        let once = Once()
+        return try await withCheckedThrowingContinuation { (c: CheckedContinuation<T, Error>) in
+            Task { do { let v = try await op(); if once.first() { c.resume(returning: v) } } catch { if once.first() { c.resume(throwing: error) } } }
+            Task { try? await Task.sleep(nanoseconds: UInt64(secs * 1e9)); if once.first() { c.resume(throwing: OCRError.captureFailed("timed out (window not visible?)")) } }
+        }
     }
 
     static func capture(window: SCWindow) async throws -> CGImage {
@@ -54,7 +64,7 @@ enum OCRTextSource {
         config.height = Int(window.frame.height * scale)
         config.showsCursor = false
         do {
-            return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+            return try await timed(8) { try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) }
         } catch {
             throw OCRError.captureFailed(error.localizedDescription)
         }
@@ -251,7 +261,7 @@ enum OCRTextSource {
             let sem = DispatchSemaphore(value: 0)   // main thread parks; the Task calls exit()
             Task.detached {
                 do {
-                    let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                    let content = try await OCRTextSource.timed(4) { try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) }
                     let match = content.windows.filter {
                         $0.isOnScreen && $0.windowLayer == 0 &&
                         ($0.owningApplication?.applicationName.localizedCaseInsensitiveContains(name) ?? false)

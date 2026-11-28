@@ -12,8 +12,8 @@ extension Reader {
     }
 
     /// Largest normal on-screen window of the app.
-    static func windowForApp(pid: pid_t, name: String, bundle: String?, titleContains: String? = nil) -> ReadTarget? {
-        let list = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
+    static func windowForApp(pid: pid_t, name: String, bundle: String?, titleContains: String? = nil, anySpace: Bool = false) -> ReadTarget? {
+        let list = (CGWindowListCopyWindowInfo([anySpace ? .optionAll : .optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
         let ws = list.filter { ($0[kCGWindowLayer as String] as? Int) == 0 }.compactMap(windowInfo).filter { $0.pid == pid && $0.frame.width > 100 && (titleContains == nil || ($0.title ?? "").contains(titleContains!)) }
         guard let w = ws.max(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }) else { return nil }
         return ReadTarget(pid: pid, appName: name, bundleID: bundle, title: w.title, windowID: w.id, frame: w.frame)
@@ -32,16 +32,20 @@ extension Reader {
     static var followWeb: AXUIElement?   // set while a scrolling web page is being followed (its position is the fingerprint)
     static var fakeIndex = 1   // the fake window's current page (1-based); our own turn increments it, a READALOUD_FAKE_MANUAL change sets it
     static var fakeBlankLeft = 0
+    static var fakeDown = false   // READALOUD_FAKE_UNCAPTURABLE="start@seconds": the fake window cannot be captured for a while (set by SelfTest)
+    /// True when the last fetchChunk failure was about capturing the window (blank / not capturable), not about its content: worth retrying.
+    static var fetchTransient = false
     static var fakePages: Bool { ProcessInfo.processInfo.environment["READALOUD_FAKE_PAGES"] != nil }
     /// Why the last fetchChunk returned nil (a user-facing message); only meaningful right after a nil result.
     static var fetchIssue = "Nothing to read here"
     /// `early` (OCR only) receives the first complete sentences of the page as soon as a fast top-band pass has read them.
     static func fetchChunk(_ t: ReadTarget, early: (([String]) -> Void)? = nil, followAfter: (norm: String, index: Int)? = nil) async -> Chunk? {
-        fetchIssue = "Nothing to read here"
+        fetchIssue = "Nothing to read here"; fetchTransient = false
         // Test hook: READALOUD_FAKE_PAGES=<dir> serves 1.txt, 2.txt, ... (one per fetch) when real page-turn keys cannot be posted.
         // READALOUD_FAKE_DELAY_MS simulates OCR time per fetch; READALOUD_FAKE_SOURCE=ocr reports the pages as OCR'd (with a top-band early result).
         if let dir = ProcessInfo.processInfo.environment["READALOUD_FAKE_PAGES"] {
             let env = ProcessInfo.processInfo.environment
+            if fakeDown { fetchIssue = "Capture is blank — this app may block screen capture"; fetchTransient = true; return nil }
             if fakeBlankLeft > 0 {   // READALOUD_FAKE_BLANK=<n>: the first n fetches after a manual move come back blank (retry test)
                 fakeBlankLeft -= 1; fetchIssue = "Capture is blank — this app may block screen capture"; return nil
             }
@@ -72,7 +76,7 @@ extension Reader {
         do {
             let img = Fast.on ? try await OCRTextSource.captureFast(windowID: t.windowID) : try await OCRTextSource.capture(windowID: t.windowID)
             TL.mark("capture")
-            if OCRTextSource.isBlank(img) { fetchIssue = "Capture is blank — this app may block screen capture"; return nil }
+            if OCRTextSource.isBlank(img) { fetchIssue = "Capture is blank — this app may block screen capture"; fetchTransient = true; return nil }
             // Fast pass over the top band of the page runs in parallel with the full-page OCR; the caller starts synthesizing from it.
             let top = TopBox()
             if let early {
@@ -101,7 +105,7 @@ extension Reader {
                 return SourceWord(norm: n, rect: CGRect(x: f.minX + w.box.minX * f.width, y: f.minY + w.box.minY * f.height,
                                                         width: w.box.width * f.width, height: w.box.height * f.height))
             }, win: t.frame)
-        } catch { appLog("ocr failed: \(error.localizedDescription)"); return nil }
+        } catch { appLog("ocr failed: \(error.localizedDescription)"); fetchTransient = true; return nil }
     }
 
     /// Thread-safe holder for the top-band result (written by the parallel pass, read when the full OCR finishes).
@@ -128,18 +132,34 @@ extension Reader {
     static func thumb(_ windowID: CGWindowID) async -> [UInt8]? {
         if Fast.on, let fast = await OCRTextSource.thumbFast(windowID: windowID) { return fast }
         guard let img = try? await OCRTextSource.capture(windowID: windowID) else { return nil }
+        return OCRTextSource.isBlank(img) ? nil : contentThumb(img)
+    }
+
+    /// Share of the window height ignored at the top (title bar, toolbar) and bottom (status / progress bar) when fingerprinting:
+    /// those bands change with focus (active / inactive dimming) without the page changing.
+    static let chromeTop = 0.10, chromeBottom = 0.08
+
+    /// 32x32 grayscale of the page CONTENT region of a window image (top and bottom chrome cropped away).
+    static func contentThumb(_ img: CGImage) -> [UInt8]? {
         var px = [UInt8](repeating: 0, count: 1024)
+        let keep = 1 - chromeTop - chromeBottom, h = 32 / keep
         let ok = px.withUnsafeMutableBytes { buf -> Bool in
             guard let ctx = CGContext(data: buf.baseAddress, width: 32, height: 32, bitsPerComponent: 8, bytesPerRow: 32,
                                       space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
             ctx.interpolationQuality = .medium
-            ctx.draw(img, in: CGRect(x: 0, y: 0, width: 32, height: 32)); return true
+            // Origin is bottom-left: the image's top `chromeTop` share ends up above the context, its bottom `chromeBottom` share below it.
+            ctx.draw(img, in: CGRect(x: 0, y: -chromeBottom * h, width: 32, height: h)); return true
         }
         return ok ? px : nil
     }
 
     static func fingerprint(_ t: ReadTarget, source: String) async -> Fingerprint {
-        if fakePages { return Fingerprint(pixels: nil, text: "fake\(fakeIndex)") }   // test hook: the real window never changes, and must not look like the user moving
+        if fakePages {   // test hook: the real window never changes, and must not look like the user moving
+            if fakeDown { return Fingerprint(pixels: nil, text: nil) }   // READALOUD_FAKE_UNCAPTURABLE: nothing can be captured right now
+            // READALOUD_FAKE_NOISE=<seconds>: the "window" looks different every few seconds (focus / chrome change) though the page is the same.
+            let period = Double(ProcessInfo.processInfo.environment["READALOUD_FAKE_NOISE"] ?? "") ?? 0
+            return Fingerprint(pixels: nil, text: "fake\(fakeIndex)" + (period > 0 ? "~\(Int(Date().timeIntervalSince1970 / period))" : ""))
+        }
         if source == "ax", let w = followWeb {   // scrolling web page: the page's top edge is the position
             return Fingerprint(pixels: nil, text: AXWebContent.webY(w).map { "web\(Int($0))" } ?? "")
         }
@@ -161,6 +181,9 @@ extension Reader {
         guard a.count == b.count, !a.isEmpty else { return 255 }
         return Double(zip(a, b).reduce(0) { $0 + abs(Int($1.0) - Int($1.1)) }) / Double(a.count)
     }
+
+    /// A fingerprint that carries no information (capture failed / AX unreadable): "unknown", never "changed".
+    static func isUnknown(_ f: Fingerprint) -> Bool { f.pixels == nil && (f.text ?? "").isEmpty }
 
     static func changed(_ a: Fingerprint, _ b: Fingerprint) -> Bool {
         if let x = a.pixels, let y = b.pixels { return diff(x, y) > 6 }
@@ -213,6 +236,7 @@ extension Reader {
         postKey(key, pid: t.pid); TL.mark("key")
         let w1 = await waitForChange(t, from: before, timeout: 2.5)
         if w1.ok { appLog("page turn: background key worked"); return ("bg-key", w1.settled) }
+        if await thumb(t.windowID) == nil { appLog("page turn: key posted but the window cannot be captured right now (covered / other Space / minimized)"); return ("uncapturable", nil) }
         let prev = NSWorkspace.shared.frontmostApplication
         let app = NSRunningApplication(processIdentifier: t.pid)
         app?.activate(options: [])

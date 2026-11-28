@@ -3,10 +3,11 @@ import AppKit
 /// Following a manual page change: stop at once, wait for the new page to settle (Kindle animates the turn), capture with retries, read from its top.
 extension Reader {
     /// The window changed without our key. Silences and discards everything queued for the old page, then re-reads once the new page holds still.
-    func userMoved(_ t: ReadTarget) {
+    /// `captured`: the settled page already read while confirming the move (nothing more to wait for).
+    func userMoved(_ t: ReadTarget, captured: (chunk: Chunk, fp: Fingerprint)? = nil) {
         guard !moving else { return }
         moving = true
-        appLog("user moved position: restarting from top of visible text (after it settles)")
+        appLog("user moved position: restarting from top of visible text" + (captured == nil ? " (after it settles)" : " (page confirmed different)"))
         SelfTest.shared.userMoved()
         gen += 1
         let g = gen, src = lastSource
@@ -16,7 +17,8 @@ extension Reader {
         speaker?.stop()   // immediate: no further old-page sentence can start; also drops speculative / lead audio
         speaker?.statusMessage = "Reading \(t.appName)…"
         Task.detached {
-            let r = await Reader.captureSettled(t, source: src)
+            let r: (chunk: Chunk, fp: Fingerprint)?
+            if let captured { r = captured } else { r = await Reader.captureSettled(t, source: src) }
             DispatchQueue.main.async {
                 guard g == self.gen else { return }
                 self.moving = false
@@ -69,5 +71,58 @@ extension Reader {
             try? await Task.sleep(nanoseconds: 250_000_000)
         }
         return best
+    }
+}
+
+// MARK: Confirming a suspected move
+
+extension Reader {
+    /// Words (normalised, 4+ letters) of some paragraphs.
+    static func wordSet(_ paras: [String]) -> Set<String> {
+        var out = Set<String>()
+        for p in paras { for w in p.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }) where w.count >= 4 { out.insert(String(w)) } }
+        return out
+    }
+
+    /// Is `c` (just captured) still the page whose text is loaded? OCR: >= 70 % of its words are in the loaded page. AX: same first paragraph
+    /// at the same position (a different position is a scroll).
+    func samePage(_ c: Chunk) -> (same: Bool, why: String) {
+        let cur = meta.filter { $0.chunk == onScreenChunk }
+        if c.source == "ax" {
+            guard let m = cur.first, let p = c.paras.first else { return (false, "no loaded text") }
+            let sameText = Reader.norm(p).hasPrefix(String(m.norm.prefix(40))) || m.norm.hasPrefix(String(Reader.norm(p).prefix(40)))
+            let f0 = m.frame, f1 = c.frames.first ?? nil
+            let samePos = (f0 == nil || f1 == nil) || (abs(f0!.minY - f1!.minY) < 3 && abs(f0!.minX - f1!.minX) < 3)
+            return (sameText && samePos, "ax first paragraph \(sameText ? "same" : "different")\(samePos ? "" : ", moved")")
+        }
+        let a = Reader.wordSet(c.paras), b = Reader.wordSet(cur.map(\.text))
+        guard !a.isEmpty, !b.isEmpty else { return (false, "no words") }
+        let r = Double(a.intersection(b).count) / Double(a.count)
+        return (r >= 0.7, "\(Int(r * 100)) % of the words are on the loaded page")
+    }
+
+    /// A page change is suspected (fingerprint differs). Speech keeps going while the page is settled and read again; only a different page
+    /// stops it and restarts at its top. The same page (focus / chrome change, window covered and uncovered) just refreshes the fingerprint;
+    /// an unreadable window is "unknown" and is looked at again later.
+    func confirmMove(_ t: ReadTarget, fp: Fingerprint) {
+        guard !moving else { return }
+        ticking = true; confirming = true
+        let g = gen, src = lastSource, ch = chunkNo
+        appLog("page change suspected: checking the page before reacting (speech continues)")
+        Task.detached {
+            let r = await Reader.captureSettled(t, source: src)
+            DispatchQueue.main.async {
+                self.ticking = false
+                guard g == self.gen else { return }
+                self.confirming = false
+                let deferred = self.turnDeferred; self.turnDeferred = false
+                defer { if deferred, g == self.gen, !self.moving { self.requestTurn("turn requested (was waiting for the page check)") } }
+                guard !self.moving, !self.fetching, ch == self.chunkNo else { return }   // a new read overtook the check
+                guard let r else { self.suspectBackoff = Date().addingTimeInterval(3); appLog("page check: window not readable right now, ignoring (\(Reader.fetchIssue))"); return }
+                let v = self.samePage(r.chunk)
+                if v.same { self.lastFP = r.fp; appLog("page check: same page (\(v.why)): not a user move"); return }
+                self.userMoved(t, captured: r)
+            }
+        }
     }
 }
