@@ -286,7 +286,7 @@ struct PopoverView: View {
             } else {
                 Menu {
                     Toggle("Highlight words", isOn: Binding(get: { highlight.enabled }, set: { highlight.enabled = $0 }))
-                    Toggle("Show floating bar", isOn: Binding(get: { ControlBarController.shared.enabled }, set: { ControlBarController.shared.enabled = $0 }))
+                    Toggle("Show orb", isOn: Binding(get: { ControlBarController.shared.enabled }, set: { ControlBarController.shared.enabled = $0 }))
                     Toggle("Launch at login", isOn: Binding(get: { loginOn }, set: { setLogin($0) }))
                     Button("Get more natural voices…", action: Self.openVoiceSettings)
                     Divider()
