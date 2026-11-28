@@ -48,6 +48,15 @@ final class ClickJump: ObservableObject {
         }
     }
 
+    /// After wake/unlock: re-enable the event tap, or rebuild it if the system invalidated it.
+    func recover() {
+        guard let t = tap else { appLog("click-jump: wake: no tap (started=\(started))"); return }
+        CGEvent.tapEnable(tap: t, enable: true)
+        if CGEvent.tapIsEnabled(tap: t) && CFMachPortIsValid(t) { appLog("click-jump: wake: tap re-enabled"); return }
+        CFMachPortInvalidate(t); tap = nil; started = false; start()
+        appLog("click-jump: wake: tap rebuilt")
+    }
+
     fileprivate func reenable() { if let tap { CGEvent.tapEnable(tap: tap, enable: true) } }
 }
 

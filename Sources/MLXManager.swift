@@ -64,6 +64,14 @@ final class MLXManager {
         client.speak(id: id, engine: engine, voice: voice, text: text)
     }
 
+    /// After wake: the helper may be suspended/killed or its pipe broken. Kill it and forget loaded state; the next speak/preload relaunches it lazily.
+    func recycleHelper() {
+        let pid = client.pid
+        client.shutdown(); loaded = []; loading = [:]; onPreparing(false)
+        idleTimer?.invalidate(); idleTimer = nil
+        appLog("mlx: helper recycled after wake (old pid \(pid.map(String.init) ?? "none"))")
+    }
+
     func cancel(id: Int) { client.cancel(id: id) }
 
     private func didLoad(_ e: MLXEngine, ms: Int) {

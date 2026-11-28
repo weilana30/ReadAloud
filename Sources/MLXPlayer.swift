@@ -116,6 +116,14 @@ final class MLXPlayer {
         onPreparing(false)
     }
 
+    /// After wake (or any system-initiated audio stop): drop a dead engine so the next start() brings the hardware back up.
+    func resetEngineAfterWake(simulateDeath: Bool = false) {
+        let was = audio.isRunning
+        if simulateDeath || !running { node.stop(); audio.stop() }
+        appLog("mlx: engine after wake: running was \(was), now \(audio.isRunning)")
+        idlePause?.cancel(); idlePause = nil
+    }
+
     func pause() { guard running, !paused else { return }; paused = true; node.pause() }
     func resume() { guard running, paused else { return }; paused = false; node.play() }
     private func applyRate() { pitch.rate = rate; pitch.bypass = abs(rate - 1) < 0.001 }

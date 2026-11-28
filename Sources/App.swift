@@ -126,6 +126,11 @@ final class ReadAloudAppDelegate: NSObject, NSApplicationDelegate {
         // Debug: --debug-voice <id> selects a voice; --debug-preload loads its MLX engine after 1 s (cold-start timing).
         if let i = args.firstIndex(of: "--debug-voice"), i + 1 < args.count { s.voiceID = args[i + 1] }
         if args.contains("--debug-preload") { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { s.warmUp() } }
+        SleepWake.shared.attach(speaker: s)
+        // Debug: --debug-sleepwake "3,10" simulates sleep->wake (notifications + killed audio engine/helper) at those seconds.
+        if let i = args.firstIndex(of: "--debug-sleepwake"), i + 1 < args.count {
+            for at in args[i + 1].split(separator: ",").compactMap({ Double($0) }) { DispatchQueue.main.asyncAfter(deadline: .now() + at) { SleepWake.shared.simulate() } }
+        }
         SelfTest.configure(args: args, speaker: s)
         if args.contains("--render-book") { Reader.shared.debugForceBook() }
         if let i = args.firstIndex(of: "--debug-close-after"), i + 1 < args.count, let secs = Double(args[i + 1]) {
@@ -233,6 +238,16 @@ final class HotKeys {
             DispatchQueue.main.async { HotKeys.shared.fire(id.id) }
             return noErr
         }, 1, &spec, nil, nil)
+        add(id: 1, key: UInt32(kVK_Escape), mods: UInt32(optionKey))
+        add(id: 2, key: UInt32(kVK_Space), mods: UInt32(controlKey | optionKey))
+        add(id: 3, key: UInt32(kVK_RightArrow), mods: UInt32(controlKey | optionKey))
+        add(id: 4, key: UInt32(kVK_LeftArrow), mods: UInt32(controlKey | optionKey))
+    }
+
+    /// Re-registers the global hotkeys (protects against the system dropping them across sleep).
+    func reregister() {
+        for r in refs { if let r { UnregisterEventHotKey(r) } }
+        refs = []
         add(id: 1, key: UInt32(kVK_Escape), mods: UInt32(optionKey))
         add(id: 2, key: UInt32(kVK_Space), mods: UInt32(controlKey | optionKey))
         add(id: 3, key: UInt32(kVK_RightArrow), mods: UInt32(controlKey | optionKey))
