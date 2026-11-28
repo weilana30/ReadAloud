@@ -78,4 +78,68 @@ enum MLXTiming {
         }
         return (starts, ends, speechEnd)
     }
+
+    /// Word start fractions (of `pcm.count`) for one sentence's audio. Starts from character-count weights, then re-anchors at the
+    /// pauses after punctuation (commas, dashes, ...) by snapping each to the best low-energy gap near its estimate, so errors in
+    /// the weights cannot accumulate over a long sentence. Returns nil when there is nothing to improve (few words, no gaps).
+    static func refineWords(_ pcm: [Float], sentence: String) -> [(range: NSRange, from: Double)]? {
+        let toks = WordMapper.tokenize(sentence).filter { !$0.norm.isEmpty }
+        guard toks.count >= 4, pcm.count > sr / 2 else { return nil }
+        let e = rms(pcm)
+        guard e.count > 20 else { return nil }
+        let p90 = e.sorted()[min(e.count - 1, Int(Double(e.count) * 0.9))]
+        let thr = max(0.003, 0.08 * p90)
+        guard let f0 = e.firstIndex(where: { $0 >= thr }), let f1 = e.lastIndex(where: { $0 >= thr }), f1 - f0 > 30 else { return nil }
+        var gaps: [(s: Int, e: Int)] = [], from = -1
+        for f in f0...f1 {
+            if e[f] < thr { if from < 0 { from = f } } else { if from >= 0, f - from >= 6 { gaps.append((from, f)) }; from = -1 }
+        }
+        guard !gaps.isEmpty else { return nil }
+        func pause(_ t: String) -> Double {
+            switch t.last {
+            case ",": return 2.5
+            case ";", ":": return 3.5
+            case "\u{2014}", "\u{2013}": return 2
+            default: return 0
+            }
+        }
+        let wt = toks.map { Double($0.norm.count) }, ps = toks.map { pause($0.text) }
+        let n = toks.count
+        var cum = [0.0]                      // weight before word i (with the pauses of earlier words)
+        for i in 0..<n { cum.append(cum[i] + wt[i] + ps[i]) }
+        let total = cum[n] - ps[n - 1], span = Double(f1 - f0 + 1)
+        // Anchors: word index after a pause, the frame where it starts, and the frame where the preceding speech ends.
+        var anchors: [(w: Int, start: Double, speechEnd: Double)] = [(0, Double(f0), 0)]
+        var lastGap = -1
+        for i in 0..<(n - 1) where ps[i] > 0 {
+            let est = Double(f0) + (cum[i + 1] - ps[i] / 2) / total * span
+            let win = max(35.0, span * 0.12)
+            var best = -1, bestScore = -Double.infinity
+            for (gi, g) in gaps.enumerated() where gi > lastGap {
+                let mid = Double(g.s + g.e) / 2, d = abs(mid - est)
+                guard d <= win else { continue }
+                let sc = Double(g.e - g.s) - 0.5 * d
+                if sc > bestScore { bestScore = sc; best = gi }
+            }
+            guard best >= 0, Double(gaps[best].e) > anchors.last!.start + 3 else { continue }
+            lastGap = best
+            anchors.append((i + 1, Double(gaps[best].e), Double(gaps[best].s)))
+        }
+        guard anchors.count > 1 else { return nil }
+        var starts = [Double](repeating: 0, count: n)
+        for (k, a) in anchors.enumerated() {
+            let last = k + 1 >= anchors.count
+            let endW = last ? n : anchors[k + 1].w
+            let endF = last ? Double(f1 + 1) : anchors[k + 1].speechEnd
+            func w(_ i: Int) -> Double { wt[i] + (i == endW - 1 && !last ? 0 : ps[i]) }   // the anchored pause lives in the gap
+            let segTot = (a.w..<endW).reduce(0.0) { $0 + w($1) }
+            var acc = 0.0
+            for i in a.w..<endW {
+                starts[i] = segTot > 0 ? a.start + acc / segTot * max(0, endF - a.start) : a.start
+                acc += w(i)
+            }
+        }
+        let len = Double(e.count)
+        return (0..<n).map { (toks[$0].range, min(1, max(0, starts[$0] / len))) }
+    }
 }

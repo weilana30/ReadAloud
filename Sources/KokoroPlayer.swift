@@ -231,7 +231,7 @@ final class KokoroPlayer {
         let pad = paraGap(idx)
         guard let buf = makeBuffer(samples, pad: len - samples.count + pad) else { return }
         let start = place(buf, speechLen: len, pad: pad, idx: idx, label: "")
-        entries.append(Entry(idx: idx, start: start, len: len, total: len + pad, words: Speaker.wordTimes(text(idx))))
+        entries.append(Entry(idx: idx, start: start, len: len, total: len + pad, words: MLXTiming.refineWords(samples, sentence: text(idx)) ?? Speaker.wordTimes(text(idx))))
         TL.audioReady(idx)
     }
 

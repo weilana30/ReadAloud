@@ -20,7 +20,7 @@ final class MLXPlayer {
     private final class Run {
         let id: Int, first: Int, end: Int
         let text: String
-        let words: [[(range: NSRange, from: Double)]]
+        var words: [[(range: NSRange, from: Double)]]
         let cum: [Double]            // cumulative weight before each sentence (count + 1 entries)
         let pauses: [Double]         // trailing-punctuation pause weight per sentence
         var pcm: [Float] = [], chunks: [[Float]] = []
@@ -244,6 +244,10 @@ final class MLXPlayer {
         if let d = ProcessInfo.processInfo.environment["READALOUD_MLX_DUMP"] {   // test hook: raw PCM + text per run
             r.pcm.withUnsafeBufferPointer { try? Data(buffer: $0).write(to: URL(fileURLWithPath: "\(d)/run\(r.id).f32")) }
             try? ((0..<r.n).map { "\(r.starts[$0]) \(r.ends[$0]) " + Speaker.speakable(text(r.first + $0)) }.joined(separator: "\n")).write(toFile: "\(d)/run\(r.id).txt", atomically: true, encoding: .utf8)
+        }
+        for k in 0..<r.n where r.ends[k] > r.starts[k] + 12000 && r.ends[k] <= r.pcm.count {
+            // Re-anchor word times at the pauses actually heard in this sentence's audio.
+            if let w = MLXTiming.refineWords(Array(r.pcm[r.starts[k]..<r.ends[k]]), sentence: text(r.first + k)) { r.words[k] = w }
         }
         r.pcm = []
         let gap = r.end >= count() ? 0.1 : (paragraph(r.end) != paragraph(r.end - 1) ? 0.25 : 0)
