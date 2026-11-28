@@ -67,7 +67,7 @@ struct OrbWaveform: View {
 
 struct OrbView: View {
     static let size: CGFloat = 30
-    static let expandedWidth: CGFloat = 126
+    static let expandedWidth: CGFloat = 154
     static let margin: CGFloat = 10            // room for the soft shadow
     static var panelSize: NSSize { NSSize(width: expandedWidth + 2 * margin, height: size + 2 * margin) }
 
@@ -107,6 +107,9 @@ struct OrbView: View {
                     .help("Click to jump")
                     .accessibilityLabel("Click to jump")
                     .accessibilityValue(clickJump.mode ? "On" : "Off")
+                    Button { ControlBarController.shared.close() } label: { Image(systemName: "xmark") }
+                        .help("Stop reading and reset")
+                        .accessibilityLabel("Stop reading and reset")
                 }
                 .buttonStyle(BarButtonStyle())
                 .transition(.opacity)

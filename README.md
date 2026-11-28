@@ -54,7 +54,7 @@ With ad-hoc signing, macOS treats every rebuild as a new app and forgets the per
 | Stop | **Stop** button in the popover (full reset) |
 | Speed | Slider in the popover |
 | Auto page turns | 📖 toggle in the popover (books and web pages) |
-| Floating orb | Gear menu → **Show orb** (on by default); hover to expand, click to play/pause, drag to move |
+| Floating orb | Gear menu → **Show orb** (on by default); hover to expand, click to play/pause, drag to move; **×** stops reading and resets the menu to **Start reading** |
 
 ## How it works
 

@@ -142,6 +142,7 @@ final class Reader: ObservableObject {
     /// Full stop (control bar close): speech, monitoring, prefetch, highlight and loaded text are all dropped. Saved positions are kept.
     func stopAll() {
         cancel()
+        ClickJump.shared.mode = false
         speaker?.stop()
         appLog("stopped: reader target=\(hasTarget) app=\(readingApp ?? "nil") speaker=\(speaker?.status ?? "?") sentences=\(speaker?.sentenceCount ?? -1)")
     }
