@@ -146,6 +146,7 @@ struct PopoverView: View {
     @State private var loginOn = SMAppService.mainApp.status == .enabled
     @State private var loginMessage: String?
     @State private var gearHover = false
+    @State private var quitHover = false
 
     private var playing: Bool { speaker.isSpeaking && !speaker.isPaused }
     private var loaded: Bool { speaker.isSpeaking || speaker.isPaused }
@@ -289,6 +290,15 @@ struct PopoverView: View {
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 .accessibilityLabel("Settings")
             }
+            Image(systemName: "power").font(.system(size: 13)).foregroundStyle(.secondary)
+                .frame(width: 28, height: 28)
+                .background(Circle().fill(Color.primary.opacity(quitHover ? 0.12 : 0)))
+                .contentShape(Circle())
+                .onHover { quitHover = $0 }
+                .onTapGesture { NSApplication.shared.terminate(nil) }
+                .help("Quit Read Aloud")
+                .accessibilityLabel("Quit Read Aloud")
+                .accessibilityAddTraits(.isButton)
         }
         .padding(.top, 4)
     }
