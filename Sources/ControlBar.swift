@@ -22,7 +22,7 @@ final class OrbPanel: NSPanel {
                    backing: .buffered, defer: false)
         level = .floating
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        isMovableByWindowBackground = true
+        isMovableByWindowBackground = false
         hidesOnDeactivate = false
         isFloatingPanel = true
         becomesKeyOnlyIfNeeded = true
@@ -34,12 +34,36 @@ final class OrbPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
+    /// Explicit drag handling (isMovableByWindowBackground is unreliable for non-activating panels with SwiftUI content).
+    /// Press and move >= 3 pt drags the panel and swallows the gesture (no click, no button action); a press without movement is a click.
+    private var downMouse: NSPoint?
+    private var dragging = false
+
     override func sendEvent(_ e: NSEvent) {
-        if e.type == .leftMouseDown { downOrigin = frame.origin }
-        super.sendEvent(e)
-        if e.type == .leftMouseUp, let o = downOrigin {
-            downOrigin = nil
-            if abs(frame.origin.x - o.x) < 2, abs(frame.origin.y - o.y) < 2 { onOrbClick?() }
+        switch e.type {
+        case .leftMouseDown:
+            downOrigin = frame.origin; downMouse = convertPoint(toScreen: e.locationInWindow); dragging = false
+            super.sendEvent(e)
+        case .leftMouseDragged:
+            guard let dm = downMouse, let o = downOrigin else { super.sendEvent(e); return }
+            let m = convertPoint(toScreen: e.locationInWindow)
+            if !dragging, hypot(m.x - dm.x, m.y - dm.y) >= 3 {
+                dragging = true
+                // cancel any button tracking: release far outside the window
+                if let up = NSEvent.mouseEvent(with: .leftMouseUp, location: NSPoint(x: -5000, y: -5000), modifierFlags: [], timestamp: e.timestamp,
+                                               windowNumber: windowNumber, context: nil, eventNumber: e.eventNumber, clickCount: 1, pressure: 0) {
+                    super.sendEvent(up)
+                }
+            }
+            if dragging { setFrameOrigin(NSPoint(x: o.x + m.x - dm.x, y: o.y + m.y - dm.y)) } else { super.sendEvent(e) }
+        case .leftMouseUp:
+            let wasDragging = dragging, had = downOrigin != nil
+            downOrigin = nil; downMouse = nil; dragging = false
+            if wasDragging { return }
+            super.sendEvent(e)
+            if had, !ignoresMouseEvents { onOrbClick?() }
+        default:
+            super.sendEvent(e)
         }
     }
 }
@@ -48,7 +72,7 @@ final class OrbPanel: NSPanel {
 
 final class ControlBarController: ObservableObject {
     static let shared = ControlBarController()
-    static let centerKey = "orbCenter"
+    static let centerKey = "orbCenter.v2"   // v2: the default moved to screen center, so older saved spots are dropped
     static let enabledKey = "showOrb"          // new key: the old "showFloatingBar" (default off) is not carried over
     private let orbSize = OrbView.size
     private let inset: CGFloat = 8, snap: CGFloat = 24
@@ -101,10 +125,26 @@ final class ControlBarController: ObservableObject {
         panel.orderFrontRegardless()
         panel.ignoresMouseEvents = false
         let args = CommandLine.arguments
-        if args.contains("--show-bar") || args.contains("--debug-speak") || args.contains("--debug-orb") {
+        if args.contains("--show-bar") || args.contains("--debug-speak") || args.contains("--debug-orb") || args.contains("--debug-drag") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self, weak panel] in
                 guard let self, let panel else { return }
-                barLog("orb: windowNumber=\(panel.windowNumber) key=\(panel.isKeyWindow) appActive=\(NSApp.isActive) visible=\(panel.isVisible) frame=\(NSStringFromRect(panel.frame)) orb=\(NSStringFromRect(self.orbFrame()))")
+                barLog("orb: windowNumber=\(panel.windowNumber) key=\(panel.isKeyWindow) appActive=\(NSApp.isActive) visible=\(panel.isVisible) frame=\(NSStringFromRect(panel.frame)) orb=\(NSStringFromRect(self.orbFrame())) screenVisibleCenter=\(NSStringFromPoint(NSPoint(x: self.screenInUse().visibleFrame.midX, y: self.screenInUse().visibleFrame.midY)))")
+            }
+            if args.contains("--debug-drag") {   // synthetic press-drag-release on the orb, then log frames
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self, weak panel] in
+                    guard let self, let panel else { return }
+                    let o = self.orbFrame(), start = NSPoint(x: o.midX, y: o.midY)
+                    func ev(_ t: NSEvent.EventType, _ p: NSPoint) -> NSEvent? {
+                        NSEvent.mouseEvent(with: t, location: panel.convertPoint(fromScreen: p), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                           windowNumber: panel.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
+                    }
+                    barLog("drag: before frame=\(NSStringFromRect(panel.frame))")
+                    if let e = ev(.leftMouseDown, start) { panel.sendEvent(e) }
+                    for i in 1...10 { if let e = ev(.leftMouseDragged, NSPoint(x: start.x - 30 * Double(i), y: start.y + 20 * Double(i))) { panel.sendEvent(e) } }
+                    if let e = ev(.leftMouseUp, NSPoint(x: start.x - 300, y: start.y + 200)) { panel.sendEvent(e) }
+                    barLog("drag: after frame=\(NSStringFromRect(panel.frame)) playing=\(self.speaker?.isSpeaking ?? false) paused=\(self.speaker?.isPaused ?? false)")
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1) { barLog("drag: settled frame=\(NSStringFromRect(panel.frame)) saved=\(UserDefaults.standard.string(forKey: Self.centerKey) ?? "nil") screenVisible=\(NSStringFromRect(self.screenInUse().visibleFrame))") }
+                }
             }
             if args.contains("--debug-orb") {   // simulate hover: expand at 3 s, leave at 6 s (collapse 1.5 s later)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in barLog("orb: debug hover in"); self?.setHover(true) }
@@ -172,15 +212,27 @@ final class ControlBarController: ObservableObject {
         NSScreen.screens.first { $0.frame.intersects(r) } ?? NSScreen.main ?? NSScreen.screens[0]
     }
 
+    /// The screen in use: the one holding the window being read, else the one under the pointer, else main.
+    private func screenInUse() -> NSScreen {
+        if let f = Reader.shared.target?.frame, !f.isEmpty, let primary = NSScreen.screens.first {
+            let r = NSRect(x: f.minX, y: primary.frame.height - f.maxY, width: f.width, height: f.height)   // CG (top-left) -> AppKit
+            let best = NSScreen.screens.max { $0.frame.intersection(r).width * $0.frame.intersection(r).height
+                                            < $1.frame.intersection(r).width * $1.frame.intersection(r).height }
+            if let best, best.frame.intersects(r) { return best }
+        }
+        let m = NSEvent.mouseLocation
+        return NSScreen.screens.first { $0.frame.contains(m) } ?? NSScreen.main ?? NSScreen.screens[0]
+    }
+
     private func initialOrbFrame() -> NSRect {
+        let vf = screenInUse().visibleFrame
         if let s = UserDefaults.standard.string(forKey: Self.centerKey) {
             let c = NSPointFromString(s)
-            if NSScreen.screens.contains(where: { $0.frame.contains(c) }) {
+            if vf.contains(c) {    // a dragged position only counts on the screen in use
                 return clampedOrb(NSRect(x: c.x - orbSize / 2, y: c.y - orbSize / 2, width: orbSize, height: orbSize))
             }
         }
-        let vf = (NSScreen.main ?? NSScreen.screens[0]).visibleFrame     // default: bottom-right
-        return NSRect(x: vf.maxX - inset - orbSize, y: vf.minY + inset, width: orbSize, height: orbSize)
+        return NSRect(x: vf.midX - orbSize / 2, y: vf.midY - orbSize / 2, width: orbSize, height: orbSize)   // default: screen center
     }
 
     private func clampedOrb(_ r: NSRect) -> NSRect {
