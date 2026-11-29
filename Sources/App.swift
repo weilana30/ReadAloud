@@ -230,7 +230,7 @@ final class ReadAloudAppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async { s.load(text: sampleText); renderControlBar(path: path, speaker: s); exit(0) }
         } else {
             if args.contains("--show-bar") { DispatchQueue.main.async { ControlBarController.shared.show(force: true) } }
-            if args.contains("--debug-speak") {
+            if args.contains("--debug-speak") || args.contains("--debug-drag") {
                 DispatchQueue.main.async { s.load(text: sampleText); s.play(); ControlBarController.shared.show(force: true) }
             }
         }
