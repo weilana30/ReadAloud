@@ -6,12 +6,28 @@ enum ReadTrail {
     /// Dominant colour of a window's content (mode of 4-bit-quantised pixels over a coarse grid, title bar skipped).
     /// Runs synchronously; call off the main thread. nil if the capture fails.
     static func pageBackground(windowID: CGWindowID) async -> NSColor? {
-        guard windowID != 0, let win = try? await OCRTextSource.window(windowID) else { return nil }
-        let cfg = SCStreamConfiguration()
-        cfg.width = 128; cfg.height = 128; cfg.showsCursor = false
-        guard let img = try? await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: win), configuration: cfg),
-              img.width > 8, img.height > 8 else { return nil }
+        guard windowID != 0 else { return nil }
+        let img: CGImage
+        do {
+            let win = try await OCRTextSource.window(windowID)
+            let cfg = SCStreamConfiguration()
+            cfg.width = 128; cfg.height = 128; cfg.showsCursor = false
+            img = try await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: win), configuration: cfg)
+        } catch {
+            appLog("hl bg sample error: \(error)")
+            guard let fb = legacyWindowImage(windowID) else { return nil }
+            return dominant(fb)
+        }
         return dominant(img)
+    }
+
+    /// Fallback when ScreenCaptureKit is slow or unavailable: the older CoreGraphics window capture, looked up dynamically.
+    private static func legacyWindowImage(_ id: CGWindowID) -> CGImage? {
+        typealias Fn = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
+        guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage") else { return nil }
+        let f = unsafeBitCast(sym, to: Fn.self)
+        // .optionIncludingWindow = 1<<3, .boundsIgnoreFraming = 1<<0, .nominalResolution = 1<<4
+        return f(.null, 1 << 3, id, (1 << 0) | (1 << 4))?.takeRetainedValue()
     }
 
     private static func dominant(_ img: CGImage) -> NSColor? {

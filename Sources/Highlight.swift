@@ -171,7 +171,10 @@ final class Highlight: ObservableObject {
     private func sampleBackground(_ windowID: CGWindowID) {
         bgWindow = windowID
         Task {
-            let c = await ReadTrail.pageBackground(windowID: windowID)
+            var r = await ReadTrail.pageBackground(windowID: windowID)
+            if r == nil { try? await Task.sleep(nanoseconds: 1_000_000_000); r = await ReadTrail.pageBackground(windowID: windowID) }
+            let c = r
+            appLog("[\(getpid())] hl bg sample win \(windowID): \(c.map { "\($0.redComponent),\($0.greenComponent),\($0.blueComponent)" } ?? "failed")")
             await MainActor.run { if self.bgWindow == windowID { self.bgColor = c; self.refresh() } }
         }
     }
