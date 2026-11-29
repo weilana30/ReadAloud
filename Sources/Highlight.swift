@@ -11,6 +11,15 @@ final class Highlight: ObservableObject {
         didSet { UserDefaults.standard.set(enabled, forKey: Self.key); refresh() }
     }
 
+    /// "Dim words already read": veil over read words in the page background colour (see ReadTrail).
+    static let dimKey = "dimReadWords"
+    @Published var dimRead: Bool = (UserDefaults.standard.object(forKey: Highlight.dimKey) as? Bool) ?? true {
+        didSet { UserDefaults.standard.set(dimRead, forKey: Self.dimKey); refresh() }
+    }
+    private var trail: [CGRect] = []          // screen rects of words read in earlier sentences of this page
+    private var bgColor: NSColor?
+    private var bgWindow: CGWindowID = 0
+
     private struct Ctx {
         let id: Int
         let win: CGRect          // window frame (global, top-left) the rects were captured in
@@ -51,6 +60,12 @@ final class Highlight: ObservableObject {
 
     /// A sentence started: maps its words to screen rects in the background, then shows them.
     func begin(id: Int, sentence: String, words: [SourceWord], win: CGRect, windowID: CGWindowID, frame: CGRect?, clip: CGRect? = nil, wordStart: Int = 0) {
+        if let o = ctx, o.windowID == windowID, o.id != id, let om = o.map {
+            var last = om.words.count - 1
+            if let loc = wordLoc, let i = om.index(of: loc), i < last - 2 { last = i }
+            if last >= 0 { trail += om.words[0...last].flatMap(\.rects); if trail.count > 4000 { trail.removeFirst(trail.count - 4000) } }
+        } else if ctx?.windowID != windowID { trail = [] }
+        if bgWindow != windowID || bgColor == nil || trail.isEmpty { sampleBackground(windowID) }
         ctx = Ctx(id: id, win: win, windowID: windowID, frame: frame, sentence: sentence, words: words, wordStart: wordStart, clip: clip, map: nil)
         wordLoc = nil
         refresh()
@@ -63,6 +78,7 @@ final class Highlight: ObservableObject {
                 appLog("[\(getpid())] hl align #\(id): wordStart=\(wordStart) of \(words.count) -> source words \(m.span.map { "\($0.lowerBound)...\($0.upperBound)" } ?? "none"); tokens->source \(src)")
                 self.ctx?.map = m
                 self.view?.setScrollShift(0); self.shiftDy = 0
+                self.dropTrail(from: m)
                 let real = m.words.filter { !WordMapper.norm($0.text).isEmpty }
                 let have = real.filter { !$0.rects.isEmpty }.count, exact = real.filter { !$0.rects.isEmpty && !$0.approx }.count
                 let missing = real.filter { $0.rects.isEmpty }.map(\.text).prefix(8).joined(separator: " ")
@@ -74,7 +90,7 @@ final class Highlight: ObservableObject {
     }
 
     /// Hides the overlay until the next sentence starts (stopped, page turning, content moved).
-    func clear() { ctx = nil; wordLoc = nil; shiftDy = 0; view?.setScrollShift(0); refresh() }
+    func clear() { ctx = nil; trail = []; bgColor = nil; wordLoc = nil; shiftDy = 0; view?.setScrollShift(0); refresh() }
 
     // MARK: Following a scrolling page
 
@@ -96,7 +112,9 @@ final class Highlight: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async {
             let m = WordMapper.build(sentence: c.sentence, words: c.words, fallbackFrame: c.frame, from: c.wordStart)
             DispatchQueue.main.async {
-                if self.ctx?.id == id { self.ctx?.map = m; self.shiftDy = 0; self.view?.setScrollShift(0); self.refresh() }
+                if self.ctx?.id == id {
+                    if self.shiftDy != 0 { self.trail = self.trail.map { $0.offsetBy(dx: 0, dy: self.shiftDy) } }
+                    self.ctx?.map = m; self.shiftDy = 0; self.view?.setScrollShift(0); self.refresh() }
                 done?()
             }
         }
@@ -105,18 +123,19 @@ final class Highlight: ObservableObject {
     private func refresh() {
         // Between sentences the next word map is built asynchronously: keep what is on screen instead of flickering.
         if enabled, active, let c = ctx, c.map == nil, view?.isShowing == true, windowOrder(c) != nil { return }
-        guard enabled, active, let c = ctx, let primary = NSScreen.screens.first, let order = windowOrder(c) else { hide(); return }
+        guard enabled, let c = ctx, active || (dimRead && c.map != nil), let primary = NSScreen.screens.first, let order = windowOrder(c) else { hide(); return }
         func visible(_ r: CGRect) -> [CGRect] {
             var p = clip(r, order: order)
             if let cl = c.clip { p = p.map { $0.intersection(cl) }.filter { !$0.isNull && $0.width > 2 && $0.height > 2 } }
             return p
         }
-        var sentence = (c.map?.lines ?? c.frame.map { [$0] } ?? []).filter { $0.width > 4 && $0.height > 4 && c.win.intersects($0) }.flatMap(visible)
+        var sentence = (!active ? [] : c.map?.lines ?? c.frame.map { [$0] } ?? []).filter { $0.width > 4 && $0.height > 4 && c.win.intersects($0) }.flatMap(visible)
         var word: [CGRect] = []
         if let m = c.map, let loc = wordLoc, let i = m.index(of: loc) {
-            word = m.words[i].rects.flatMap(visible)
+            if active { word = m.words[i].rects.flatMap(visible)
             // A word that could not be placed keeps the pill on the nearest earlier word instead of dropping it.
             if word.isEmpty, let p = (0..<i).reversed().first(where: { !m.words[$0].rects.isEmpty }) { word = m.words[p].rects.flatMap(visible) }
+            }
             let key = "\(c.id):\(i)"
             if key != lastLogged {
                 lastLogged = key
@@ -128,17 +147,40 @@ final class Highlight: ObservableObject {
             }
         }
         if c.map == nil { sentence = [] }   // don't flash a coarse box while the word map is still being computed
-        guard !sentence.isEmpty || !word.isEmpty else { hide(); return }
+        var veil: [CGRect] = []
+        if dimRead, let m = c.map {
+            var read = trail
+            if let loc = wordLoc, let i = m.index(of: loc) { read += m.words[0..<i].flatMap(\.rects) }
+            veil = ReadTrail.mergeRuns(read).map { $0.insetBy(dx: -1, dy: -1) }.filter { c.win.intersects($0) }.flatMap(visible)
+        }
+        guard !sentence.isEmpty || !word.isEmpty || !veil.isEmpty else { hide(); return }
         let p = panel ?? makePanel()
         let f = NSRect(x: c.win.minX, y: primary.frame.height - c.win.maxY, width: c.win.width, height: c.win.height)
         if p.frame != f { p.setFrame(f, display: false) }
-        view?.update(sentence: sentence, word: word, origin: c.win.origin, height: c.win.height)
+        view?.update(sentence: sentence, word: word, veil: veil, veilColor: bgColor, origin: c.win.origin, height: c.win.height)
         hideGen += 1
         if !p.isVisible { p.orderFrontRegardless() }
     }
 
+    /// Reading went back (new page / click earlier): forget trail rects at or after the new sentence's first word.
+    private func dropTrail(from m: SentenceMap) {
+        guard let f = m.words.first(where: { !$0.rects.isEmpty })?.rects.first else { return }
+        trail.removeAll { $0.midY > f.maxY || (abs($0.midY - f.midY) < f.height * 0.5 && $0.minX >= f.minX - 1) }
+    }
+
+    private func sampleBackground(_ windowID: CGWindowID) {
+        bgWindow = windowID
+        Task {
+            var r = await ReadTrail.pageBackground(windowID: windowID)
+            if r == nil { try? await Task.sleep(nanoseconds: 1_000_000_000); r = await ReadTrail.pageBackground(windowID: windowID) }
+            let c = r
+            appLog("[\(getpid())] hl bg sample win \(windowID): \(c.map { "\($0.redComponent),\($0.greenComponent),\($0.blueComponent)" } ?? "failed")")
+            await MainActor.run { if self.bgWindow == windowID { self.bgColor = c; self.refresh() } }
+        }
+    }
+
     private func hide() {
-        view?.update(sentence: [], word: [], origin: .zero, height: 0)
+        view?.update(sentence: [], word: [], veil: [], veilColor: nil, origin: .zero, height: 0)
         hideGen += 1
         let g = hideGen
         // Let the fade-out finish before the panel leaves the screen.

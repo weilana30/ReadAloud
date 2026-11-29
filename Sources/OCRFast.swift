@@ -12,7 +12,7 @@ extension OCRTextSource {
     private static func cached() -> (id: CGWindowID, win: SCWindow, at: Date)? { lock.lock(); defer { lock.unlock() }; return cachedWindow }
     private static func setCached(_ v: (id: CGWindowID, win: SCWindow, at: Date)?) { lock.lock(); cachedWindow = v; lock.unlock() }
 
-    private static func window(_ id: CGWindowID) async throws -> SCWindow {
+    static func window(_ id: CGWindowID) async throws -> SCWindow {
         if let c = cached(), c.id == id, Date().timeIntervalSince(c.at) < 3 { return c.win }
         let content = try await OCRTextSource.timed(4) { try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) }
         guard let w = content.windows.first(where: { $0.windowID == id }) else { throw OCRError.windowNotFound("windowID \(id)") }
