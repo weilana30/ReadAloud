@@ -13,11 +13,7 @@ final class HighlightView: NSView {
     private var pillFill = CGColor.clear, pillStroke = CGColor.clear, sentenceFill = CGColor.clear
     private var observer: NSObjectProtocol?
 
-    private var veilLayers: [CALayer] = []
-    private var veilKey: [CGRect] = []
-    private var veilColor: CGColor?
-
-    var isShowing: Bool { pillShown || !sentenceLayers.isEmpty || !veilLayers.isEmpty }
+    var isShowing: Bool { pillShown || !sentenceLayers.isEmpty }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -55,43 +51,12 @@ final class HighlightView: NSView {
         CATransaction.commit()
     }
 
-    func update(sentence: [CGRect], word: [CGRect], veil: [CGRect] = [], veilColor vc: NSColor? = nil, origin: CGPoint, height: CGFloat) {
+    func update(sentence: [CGRect], word: [CGRect], origin: CGPoint, height: CGFloat) {
         let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         func local(_ r: CGRect) -> CGRect { CGRect(x: r.minX - origin.x, y: height - (r.maxY - origin.y), width: r.width, height: r.height) }
         let s = sentence.map { local($0).insetBy(dx: -3, dy: -2) }
         if s != sentenceKey { setSentence(s); sentenceKey = s }
-        setVeil(veil.map(local), color: vc, reduce: reduce)
         if let w = word.first { movePill(to: local(w).insetBy(dx: -5, dy: 2), reduce: reduce) } else { hidePill(reduce: reduce) }
-    }
-
-    // MARK: Read trail veil
-
-    /// Page-background-coloured veil (~45%) over already-read words; grows by animating frames (instant with Reduce Motion).
-    private func setVeil(_ rects: [CGRect], color: NSColor?, reduce: Bool) {
-        let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        let base = color ?? (dark ? NSColor.black : NSColor.white)
-        let cg = base.withAlphaComponent(0.45).cgColor
-        if rects == veilKey && veilColor == cg { return }
-        veilKey = rects; veilColor = cg
-        while veilLayers.count > rects.count { veilLayers.removeLast().removeFromSuperlayer() }
-        for (i, r) in rects.enumerated() {
-            if i < veilLayers.count {
-                let l = veilLayers[i]
-                CATransaction.begin()
-                if reduce { CATransaction.setDisableActions(true) } else { CATransaction.setAnimationDuration(0.15) }
-                l.frame = r; l.backgroundColor = cg
-                CATransaction.commit()
-            } else {
-                let l = CALayer()
-                l.cornerRadius = 2; l.zPosition = -1
-                CATransaction.begin(); CATransaction.setDisableActions(true)
-                l.frame = r; l.backgroundColor = cg; l.opacity = 0
-                layer?.addSublayer(l)
-                CATransaction.commit()
-                fade(l, to: 1, duration: reduce ? 0.01 : 0.15)
-                veilLayers.append(l)
-            }
-        }
     }
 
     // MARK: Sentence tint
