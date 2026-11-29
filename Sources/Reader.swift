@@ -115,7 +115,7 @@ final class Reader: ObservableObject {
 
     /// Ends the "pick start point" mode by reading `t`: from the sentence under `p` (global top-left coords), or from the top of the visible text when `p` is nil.
     func startPicked(_ t0: ReadTarget, at p: CGPoint?) {
-        guard let p else { start(t0, useSaved: true); return }
+        guard let p else { start(t0, useSaved: false); return }   // Return = top of the visible text, as the chip says
         cancel()
         let g = gen
         target = t0
