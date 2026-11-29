@@ -106,7 +106,45 @@ final class Reader: ObservableObject {
     }
 
     func readWindowPicker() {
-        WindowPicker.shared.present { [weak self] w in if let w { self?.read(picked: w) } }
+        WindowPicker.shared.present { w in
+            guard let w else { return }
+            // Don't start yet: let the user click the sentence to start from (Return = top of the page, Esc = cancel).
+            PickStart.shared.begin(ReadTarget(pid: w.pid, appName: w.appName, bundleID: w.bundleID, title: w.title, windowID: w.windowID, frame: w.frame))
+        }
+    }
+
+    /// Ends the "pick start point" mode by reading `t`: from the sentence under `p` (global top-left coords), or from the top of the visible text when `p` is nil.
+    func startPicked(_ t0: ReadTarget, at p: CGPoint?) {
+        guard let p else { start(t0, useSaved: false); return }   // Return = top of the visible text, as the chip says
+        cancel()
+        let g = gen
+        target = t0
+        speaker?.warmUp()
+        speaker?.statusMessage = "Reading \(t0.appName)…"
+        Task.detached {
+            guard let t = Reader.currentWindow(t0), let c = await Reader.fetchChunk(t) else {
+                let why = Reader.fetchIssue
+                DispatchQueue.main.async { if g == self.gen { self.target = nil; self.fail(why); appLog("read: \(why) (\(t0.appName))") } }
+                return
+            }
+            let fp = await Reader.fingerprint(t, source: c.source)
+            let wi = Reader.hitWord(p, words: c.words, pid: t.pid) ?? Reader.firstWordBelow(p, words: c.words)
+            DispatchQueue.main.async {
+                guard g == self.gen else { return }
+                self.target = t
+                appLog("pick-start: click at \(Int(p.x)),\(Int(p.y)) → " + (wi.map { "word \($0) '\(c.words[$0].norm)'" } ?? "top of page"))
+                self.begin(c, fp: fp, useSaved: false, startWord: wi)
+            }
+        }
+    }
+
+    /// First word (reading order) whose box lies below `p`: where to start when the click was not on text.
+    static func firstWordBelow(_ p: CGPoint, words: [SourceWord]) -> Int? {
+        words.indices.first { i in
+            let w = words[i]
+            guard let r = w.rect ?? WordMapper.axRect(w, live: w.ax.flatMap { AXTextSource.frame(of: $0) }) else { return false }
+            return r.midY > p.y
+        }
     }
 
     func read(picked w: PickedWindow) {
