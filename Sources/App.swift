@@ -51,6 +51,28 @@ final class ReadAloudAppDelegate: NSObject, NSApplicationDelegate {
             let name = args[i + 1]
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { Reader.shared.readApp(named: name) }
         }
+        // Debug: --debug-pick "App[:title]" enters "pick start point" mode on that window (as if chosen in the picker);
+        // --debug-pickkey "return@6" / "esc@6" posts that key (real synthetic key event).
+        if let i = args.firstIndex(of: "--debug-pick"), i + 1 < args.count {
+            let spec = args[i + 1].split(separator: ":", maxSplits: 1).map(String.init)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                guard let app = NSWorkspace.shared.runningApplications.first(where: { $0.localizedName == spec[0] }),
+                      let t = Reader.windowForApp(pid: app.processIdentifier, name: spec[0], bundle: app.bundleIdentifier, titleContains: spec.count > 1 ? spec[1] : nil) else { appLog("debug-pick: no window"); return }
+                PickStart.shared.begin(t)
+            }
+        }
+        if let i = args.firstIndex(of: "--debug-pickkey"), i + 1 < args.count {
+            for step in args[i + 1].split(separator: ",") {
+                let a = step.split(separator: "@"); guard a.count == 2, let at = Double(a[1]) else { continue }
+                DispatchQueue.main.asyncAfter(deadline: .now() + at) {
+                    appLog("debug-pickkey: \(a[0])")
+                    for down in [true, false] {
+                        let e = CGEvent(keyboardEventSource: CGEventSource(stateID: .hidSystemState), virtualKey: a[0] == "esc" ? 53 : 36, keyDown: down)
+                        e?.post(tap: .cghidEventTap)
+                    }
+                }
+            }
+        }
         // Debug: --debug-optclick "x,y,delaySeconds" posts a synthetic ⌥-click (global top-left coords) from this (permitted) process.
         if let i = args.firstIndex(of: "--debug-optclick"), i + 1 < args.count {
             let v = args[i + 1].split(separator: ",").compactMap { Double($0) }
