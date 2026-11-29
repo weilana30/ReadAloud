@@ -61,7 +61,6 @@ final class Reader: ObservableObject {
     var gen = 0
     var target: ReadTarget?
     var meta: [ChunkMeta] = []
-    var chunkLead: [Int: [String]] = [:]   // per chunk: sentences before the queued ones on that page (skipped/overlap), for word alignment
     var chunkNo = 0, paraCounter = 0, onScreenChunk = 1
     var fetching = false, ended = false, ticking = false
     var advanceOnAppend = false
@@ -223,22 +222,19 @@ final class Reader: ObservableObject {
         followMode = c.follow != nil; followLast = c.follow?.last; Reader.followWeb = c.follow?.web
         fs.reset(); fs.web = c.follow?.web; fs.viewport = c.follow?.viewport ?? .zero
         var items = ingest(c, first: true).items
-        var lead: [String] = []
         guard !items.isEmpty else { fail("Nothing to read here"); return }
         readingApp = t.appName; pageNo = Reader.bookIDs.contains(t.bundleID ?? "") ? 1 : nil
         isBookLike = Reader.pagedIDs.contains(t.bundleID ?? "") || followMode; holding = false
         var starts = Reader.sentenceStarts(items.map(\.text), words: c.words)
         if let w = startWord, let k = Reader.sentenceOfWord(w, texts: items.map(\.text), words: c.words), k > 0 {
             appLog("jump: starting at sentence \(k) of visible text")
-            lead = items.prefix(k).map(\.text)
             items.removeFirst(k); starts.removeFirst(k)
         } else if startWord == nil, useSaved, let saved = UserDefaults.standard.dictionary(forKey: posKey(t)), let s = saved["s"] as? String,
            let i = items.firstIndex(where: { Reader.norm($0.text) == Reader.norm(s) }), i > 0 {
             appLog("resume: starting at saved sentence #\(i) of visible text")
-            lead = items.prefix(i).map(\.text)
             items.removeFirst(i); starts.removeFirst(i)
         }
-        meta = []; chunkLead = [:]; register(items, c, starts: starts, lead: lead)
+        meta = []; register(items, c, starts: starts)
         speaker.load(items: items.map { SpeakItem(text: $0.text, paragraph: $0.para) })
         speakerGen = speaker.loadGeneration
         ClickJump.shared.start()
@@ -251,9 +247,8 @@ final class Reader: ObservableObject {
         scheduleLookahead()
     }
 
-    func register(_ items: [QItem], _ c: Chunk, starts: [Int]? = nil, lead: [String] = []) {
-        if chunkLead[chunkNo] == nil { chunkLead[chunkNo] = lead }
-        let st = starts ?? Reader.sentenceStarts(items.map(\.text), words: c.words, lead: lead)
+    func register(_ items: [QItem], _ c: Chunk, starts: [Int]? = nil) {
+        let st = starts ?? Reader.sentenceStarts(items.map(\.text), words: c.words)
         meta += items.enumerated().map { (n, it) in
             let last = WordMapper.tokenize(it.text).last { !$0.norm.isEmpty }
             return ChunkMeta(norm: Reader.norm(it.text), source: c.source, chunk: chunkNo, frame: it.frame, words: c.words, win: c.win,
@@ -269,12 +264,12 @@ final class Reader: ObservableObject {
     /// `novel` is false when nothing new remained after removing the overlap with what was already queued.
     /// A trailing unterminated sentence is returned as its own item with `partial` set (spoken up to the page's last word);
     /// the next page's first fragment is then spoken as the remainder, with any scrolled overlap of the fragment removed.
-    private func ingest(_ c: Chunk, first: Bool) -> (items: [QItem], novel: Bool, dropped: Int, lead: [String]) {
+    private func ingest(_ c: Chunk, first: Bool) -> (items: [QItem], novel: Bool, dropped: Int) {
         var s: [QItem] = []
         for (i, p) in c.paras.enumerated() {
             for sent in Speaker.split(p) { s.append((sent, paraCounter + i, c.frames[i], false)) }
         }
-        var dropped = 0, lead: [String] = []
+        var dropped = 0
         if !first {
             var qm = Array(meta.suffix(60))
             let frag = qm.last?.partial == true ? qm.removeLast() : nil
@@ -282,20 +277,16 @@ final class Reader: ObservableObject {
             for k in stride(from: min(q.count, n.count), through: 1, by: -1) where Array(q.suffix(k)) == Array(n.prefix(k)) {
                 dropped = k; break
             }
-            lead = s.prefix(dropped).map(\.text)
             s.removeFirst(dropped)
             if let frag, let f = s.first, Reader.norm(f.text).hasPrefix(frag.norm) {   // scrolled overlap: the fragment is repeated at the top
-                if let rest = Reader.dropWords(f.text, normPrefix: frag.norm) {
-                    lead.append(String(f.text.dropLast(rest.count)))
-                    s[0].text = rest
-                } else { lead.append(f.text); s.removeFirst() }
+                if let rest = Reader.dropWords(f.text, normPrefix: frag.norm) { s[0].text = rest } else { s.removeFirst() }
                 dropped += 1
             }
         }
         let novel = !s.isEmpty
         paraCounter += c.paras.count
         if c.follow == nil, let last = s.last, let ch = last.text.last, !Reader.terminals.contains(ch), !Reader.isHeading(last.text, in: c) { s[s.count - 1].partial = true }
-        return (s, novel, dropped, lead)
+        return (s, novel, dropped)
     }
 
     /// `text` without its leading words whose normalised form makes up `normPrefix`; nil if nothing is left.
@@ -336,7 +327,6 @@ final class Reader: ObservableObject {
 
     /// Word callback: the final word of the last queued sentence is the last word on the page.
     private func wordStarted(_ i: Int, _ r: NSRange) {
-        Highlight.shared.word(sentence: i, range: r)
         guard let speaker, speaker.loadGeneration == speakerGen, target != nil, !fetching, !ended, !holding,
               i == meta.count - 1, i == speaker.sentenceCount - 1, let loc = meta[i].lastLoc, r.location + r.length > loc else { return }
         requestTurn("turn requested at word '\(meta[i].lastWord)' (last on page)")
@@ -462,7 +452,7 @@ final class Reader: ObservableObject {
         let r = ingest(c, first: false)
         if !r.novel { finishDocument(followMode ? "no more text below the last paragraph read" : "no new text after page turn (\(path))"); return }
         onScreenChunk = chunkNo
-        register(r.items, c, lead: r.lead)
+        register(r.items, c)
         let old = speaker.sentenceCount, adv = advanceOnAppend
         advanceOnAppend = false
         TL.expect(old)

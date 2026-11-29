@@ -97,15 +97,12 @@ extension Reader {
     }
 
     func applyBookWords(_ ch: Int, _ w: [SourceWord], _ win: CGRect, tag: String, since: Date) {
-        let idxs = meta.indices.filter { meta[$0].chunk == ch }
-        guard !idxs.isEmpty else { return }
-        // The sentences were queued before any word list existed (wordStart 0): align them now, in reading order, so a sentence or
-        // phrase that also occurs earlier on the page is matched at its own position.
-        let starts = Reader.sentenceStarts(idxs.map { meta[$0].text }, words: w, lead: chunkLead[ch] ?? [])
-        for (n, i) in idxs.enumerated() { meta[i].words = w; meta[i].win = win; meta[i].wordStart = starts[n] }
-        appLog("book words: chunk \(ch) \(tag) (\(w.count) words) \(Int(Date().timeIntervalSince(since) * 1000)) ms after the text was queued; sentence word starts \(starts.prefix(12))")
+        var any = false
+        for i in meta.indices where meta[i].chunk == ch { meta[i].words = w; meta[i].win = win; any = true }
+        guard any else { return }
+        appLog("book words: chunk \(ch) \(tag) (\(w.count) words) \(Int(Date().timeIntervalSince(since) * 1000)) ms after the text was queued")
         if let k = lastStarted, k < meta.count, meta[k].chunk == ch, ch == onScreenChunk, !fetching, let t = target {
-            Highlight.shared.begin(id: k, sentence: meta[k].text, words: w, win: win, windowID: t.windowID, frame: meta[k].frame, clip: nil, wordStart: meta[k].wordStart)
+            Highlight.shared.begin(id: k, sentence: meta[k].text, words: w, win: win, windowID: t.windowID, frame: meta[k].frame, clip: nil)
         }
     }
 

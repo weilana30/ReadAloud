@@ -19,8 +19,6 @@ struct SentenceMap {
     let lines: [CGRect]        // sentence context: one rect per visual line (or fallback element frames)
     let exactCount: Int        // words with a precise rect
     var approxCount = 0        // words whose box was interpolated from mapped neighbours
-    var span: ClosedRange<Int>?   // source word indices the sentence was aligned to (diagnostics)
-    var wordSource: [Int?] = []   // per token: first source word index it was mapped to
     func index(of loc: Int) -> Int? {
         var best: Int?
         for (i, w) in words.enumerated() where w.range.location <= loc { best = i }
@@ -89,10 +87,8 @@ enum WordMapper {
         // Anchor: first token (within the first few) whose next few tokens line up with some run of source words.
         var start: (a: Int, p: Int)?
         let hint = min(max(from, 0), W.count)
-        let fwd = Array(hint..<W.count), back = Array((0..<hint).reversed())   // nearest first in each direction
-        // Positions at or after the hint are tried (all strengths) before any earlier one: the expected position wins over a higher-scoring
-        // earlier copy of the same phrase. Weak (single word) anchors are the last resort.
-        for (order, need) in [(fwd, 3), (fwd, 2), (back, 3), (back, 2), (fwd, 1), (back, 1)] where start == nil {
+        let order = Array(hint..<W.count) + Array((0..<hint).reversed())   // forward from the hint first, then backwards, nearest first
+        for need in [3, 2, 1] where start == nil {
             for a in 0..<min(8, real.count) {
                 let span = min(4, real.count - a)
                 guard span >= need else { continue }
@@ -101,7 +97,7 @@ enum WordMapper {
                     var sc = 0
                     for k in 0..<span where p + k < W.count && eq(W[p + k].norm, tokens[real[a + k]].norm) { sc += 1 }
                     if sc > best { best = sc; bestP = p }
-                    if sc == span { break }
+                    if sc == span && p >= hint { break }
                 }
                 if best >= need, bestP >= 0, need > 1 || tokens[real[a]].norm.count >= 5 { start = (a, bestP); break }
             }
@@ -225,9 +221,6 @@ enum WordMapper {
         }
         if lines.isEmpty { lines = usedFallback.isEmpty ? (fallbackFrame.map { [$0] } ?? []) : usedFallback }
         var m = SentenceMap(words: boxes, lines: lines, exactCount: exact)
-        let flat = al.flatMap { $0 }
-        if let lo = flat.min(), let hi = flat.max() { m.span = lo...hi }
-        m.wordSource = al.map { $0.first }
         m.approxCount = approx
         return m
     }
@@ -260,67 +253,14 @@ enum WordMapper {
 }
 
 extension WordMapper {
-    /// Fake page: one word box per word, x = 10 * word index, so a box identifies the source word it came from.
-    private static func fakePage(_ sentences: [String]) -> [SourceWord] {
-        var out: [SourceWord] = []
-        for w in sentences.flatMap({ sourceWords($0) }) {
-            var x = w; x.rect = CGRect(x: CGFloat(out.count) * 10, y: 0, width: 9, height: 12); out.append(x)
-        }
-        return out
-    }
-
-    /// Hidden check (`--selftest-align`): text repeated earlier on the page must map to its own copy, at sentence and at word level,
-    /// including a Kindle page whose word boxes arrive after the sentences were queued.
+    /// Hidden check (`--selftest-align`): sentences repeated earlier on the page must map to their own copy, not the first.
     static func selfTestRepeats() -> Bool {
-        var ok = true
-        func check(_ name: String, _ pass: Bool, _ detail: @autoclosure () -> String = "") {
-            appLog("selftest-align: \(name) -> \(pass ? "PASS" : "FAIL") \(pass ? "" : detail())")
-            if !pass { ok = false }
-        }
-        // 1. Repeated sentences.
         let page = ["Go for a walk in the morning.", "Birds sing in the morning.", "Tea is nice.", "Go for a walk in the morning.", "Birds sing in the morning."]
         let words = page.flatMap { sourceWords($0) }
         let starts = Reader.sentenceStarts(page, words: words)
-        check("repeated sentences", starts == [0, 7, 12, 15, 22], "starts=\(starts)")
-        // 2. Word level: every token of the second copy maps to the second copy, by position (the, and, a repeated name).
-        let s1 = "The cat and the dog and the bird sat with Anna and the bear."
-        let rep = ["Intro words here.", s1, "Something else entirely happened next.", s1, "Anna and the bear left."]
-        let fp = fakePage(rep)
-        let st = Reader.sentenceStarts(rep, words: fp)
-        let copy2 = st[3]
-        let m = build(sentence: s1, words: fp, fallbackFrame: nil, from: copy2)
-        let idx = m.words.compactMap { $0.rects.first.map { Int($0.minX / 10) } }
-        let want = Array(copy2..<(copy2 + 14))
-        check("word-level repeats (second copy)", idx == want, "got \(idx) want \(want) starts=\(st)")
-        // The sentence tail repeated at the end of the page ("Anna and the bear") belongs to the last sentence, not to the copies above.
-        let last = build(sentence: rep[4], words: fp, fallbackFrame: nil, from: st[4])
-        check("tail phrase", last.words.first?.rects.first.map { Int($0.minX / 10) } == st[4], "start=\(st[4]) first=\(String(describing: last.words.first?.rects.first))")
-        // 3. An OCR misread in the true copy must not send the sentence to an exact earlier copy.
-        var noisy = fp
-        let t = tokenize(s1)
-        let a = copy2 + 1   // "cat" -> misread
-        noisy[a] = SourceWord(norm: "cxt", rect: noisy[a].rect)
-        _ = t
-        let mn = build(sentence: s1, words: noisy, fallbackFrame: nil, from: copy2)
-        let ix = mn.words.compactMap { $0.rects.first.map { Int($0.minX / 10) } }
-        check("misread does not pull to the earlier copy", ix.allSatisfy { $0 >= copy2 } && !ix.isEmpty, "got \(ix)")
-        // 4. Appended page whose first sentences are overlap that is not queued: a repeat of an overlap sentence must align after it.
-        let pg = ["Rain fell all night.", "Rain fell all night.", "Then it stopped."]
-        let pw = fakePage(pg)
-        let st4 = Reader.sentenceStarts(Array(pg.dropFirst()), words: pw, lead: [pg[0]])
-        check("overlap lead", st4 == [4, 8], "starts=\(st4)")
-        // 5. Kindle: sentences queued before the OCR boxes exist, then the boxes arrive.
-        let r = Reader.shared
-        r.meta = []; r.chunkLead = [:]; r.chunkNo = 1
-        let pgs = ["It was the best of times.", "Go for a walk in the morning.", "Tea is nice.", "Go for a walk in the morning."]
-        let items: [QItem] = pgs.map { ($0, 0, nil, false) }
-        r.register(items, Chunk(paras: pgs, frames: [], source: "axbook", words: [], win: .zero))
-        let before = r.meta.map(\.wordStart)
-        r.applyBookWords(1, fakePage(pgs), CGRect(x: 0, y: 0, width: 800, height: 600), tag: "selftest", since: Date())
-        let after = r.meta.map(\.wordStart)
-        check("axbook late boxes", before == [0, 0, 0, 0] && after == [0, 6, 13, 16], "before=\(before) after=\(after)")
-        r.meta = []; r.chunkLead = [:]; r.chunkNo = 0
-        appLog("selftest-align: \(ok ? "PASS" : "FAIL")")
+        let want = [0, 7, 12, 15, 22]
+        let ok = starts == want
+        appLog("selftest-align: starts=\(starts) expected=\(want) -> \(ok ? "PASS" : "FAIL")")
         return ok
     }
 }

@@ -111,18 +111,15 @@ extension Reader {
 
     /// Word index where each sentence starts: sentences are aligned to the word list in reading order, each searched only
     /// from where the previous one ended, so a phrase repeated earlier on the page is never matched in place of this copy.
-    /// `lead`: sentences that precede `texts` on the page but are not queued (already-read overlap, skipped by pick-start/resume); they only advance the cursor.
-    static func sentenceStarts(_ texts: [String], words: [SourceWord], lead: [String] = []) -> [Int] {
+    static func sentenceStarts(_ texts: [String], words: [SourceWord]) -> [Int] {
         var cursor = 0
-        func place(_ s: String) -> Int {
+        return texts.map { s in
             guard cursor < words.count else { return cursor }
             let al = WordMapper.align(WordMapper.tokenize(s), words, from: cursor).flatMap { $0 }
             guard let lo = al.min(), let hi = al.max(), lo >= cursor else { return cursor }
             cursor = hi + 1
             return lo
         }
-        for s in lead { _ = place(s) }
-        return texts.map(place)
     }
 
     /// Sentence (index into `texts`) that owns source word `wi`; sentences are aligned to the word list in reading order.

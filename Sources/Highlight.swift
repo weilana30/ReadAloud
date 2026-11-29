@@ -38,15 +38,9 @@ final class Highlight: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] sp, pa in self?.active = sp && !pa; self?.refresh() }
             .store(in: &bag)
+        speaker.onWord = { [weak self] r in self?.wordLoc = r.location; self?.refresh() }
         HighlightDemo.runIfRequested()
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in if self?.ctx != nil { self?.refresh() } }
-    }
-
-    /// A word of sentence `id` started (character range inside that sentence). Callbacks of another sentence (the previous one finishing, a
-    /// stale estimate) must not move the pill inside the current one.
-    func word(sentence id: Int, range r: NSRange) {
-        guard let c = ctx, c.id == id else { return }
-        wordLoc = r.location; refresh()
     }
 
     /// A sentence started: maps its words to screen rects in the background, then shows them.
@@ -59,8 +53,6 @@ final class Highlight: ObservableObject {
             let m = WordMapper.build(sentence: sentence, words: words, fallbackFrame: frame, from: wordStart)
             DispatchQueue.main.async {
                 guard self.ctx?.id == id else { return }
-                let src = m.wordSource.prefix(40).map { $0.map(String.init) ?? "-" }.joined(separator: ",")
-                appLog("[\(getpid())] hl align #\(id): wordStart=\(wordStart) of \(words.count) -> source words \(m.span.map { "\($0.lowerBound)...\($0.upperBound)" } ?? "none"); tokens->source \(src)")
                 self.ctx?.map = m
                 self.view?.setScrollShift(0); self.shiftDy = 0
                 let real = m.words.filter { !WordMapper.norm($0.text).isEmpty }
@@ -121,8 +113,7 @@ final class Highlight: ObservableObject {
             if key != lastLogged {
                 lastLogged = key
                 let st = WordMapper.norm(m.words[i].text).isEmpty ? "punct" : m.words[i].rects.isEmpty ? "NONE" : (m.words[i].approx ? "approx" : "exact")
-                let srcIdx = i < m.wordSource.count ? (m.wordSource[i].map(String.init) ?? "-") : "-"
-                appLog("[\(getpid())] hlstat #\(c.id) w\(i) '\(m.words[i].text)' \(st) src=\(srcIdx)")
+                appLog("[\(getpid())] hlstat #\(c.id) w\(i) '\(m.words[i].text)' \(st)")
                 let r = m.words[i].rects.first.map { "\(Int($0.minX)),\(Int($0.minY)) \(Int($0.width))x\(Int($0.height))" } ?? "none"
                 appLog("hl word '\(m.words[i].text)' rect=\(r)")
             }
