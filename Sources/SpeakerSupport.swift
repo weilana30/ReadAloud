@@ -70,33 +70,6 @@ extension Speaker {
         }
     }
 
-    static func split(_ text: String) -> [String] {
-        let tokenizer = NLTokenizer(unit: .sentence)
-        tokenizer.string = text
-        var out: [String] = []
-        tokenizer.enumerateTokens(in: text.startIndex..<text.endIndex) { range, _ in
-            let s = text[range].trimmingCharacters(in: .whitespacesAndNewlines)
-            if !s.isEmpty { out.append(s) }
-            return true
-        }
-        return out
-    }
-
-    /// Length-preserving clean-up (UTF-16 offsets must stay valid for highlighting): whitespace/newlines and curly quotes become plain ones.
-    static func speakable(_ s: String) -> String {
-        var out = String.UnicodeScalarView()
-        for c in s.unicodeScalars {
-            switch c.value {
-            case 0x2018, 0x2019: out.append("'")
-            case 0x201C, 0x201D: out.append("\"")
-            case 0x00A0, 0x0009, 0x000A, 0x000D, 0x2028, 0x2029: out.append(" ")
-            case 0x00AD: out.append("\u{200B}")   // soft hyphen -> zero-width space (same length, silent)
-            default: out.append(c)
-            }
-        }
-        return String(out)
-    }
-
     /// Kokoro first-clause split. Synthesis runs at ~0.65x real time, so a long first piece delays the start and a long second piece
     /// stalls mid-sentence. The sentence is cut into a short lead (up to the first comma/semicolon/colon/dash if that is 4-6 words in,
     /// else 4 words) followed by pieces growing ~1.5x each (cut at clause punctuation when close), so every piece is ready before the
