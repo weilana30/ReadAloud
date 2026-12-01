@@ -30,11 +30,16 @@ final class PickStart {
         target = t; frame = Reader.currentWindow(t)?.frame ?? t.frame; active = true; missing = 0
         installTap()
         let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        let o = makePanel(size: appKitRect(frame.insetBy(dx: -Self.pad, dy: -Self.pad)).size, hosting: NSHostingView(rootView: PickOutlineView(reduceMotion: reduce)))
+        let magicOK = MagicCleaner.available(for: t)
+        MagicCleaner.shared.reset(for: t)
+        let o = makePanel(size: appKitRect(frame.insetBy(dx: -Self.pad, dy: -Self.pad)).size, hosting: NSHostingView(rootView: PickOutlineView(reduceMotion: reduce, magicAvailable: magicOK, magic: MagicCleaner.shared)))
         let g = makePanel(size: CGSize(width: 190, height: 34), hosting: NSHostingView(rootView: PickTagView(reduceMotion: reduce)))
         outline = o; tag = g
         place(); o.orderFrontRegardless(); updateTag()
         appLog("pick-start: on for \(t.appName) '\(t.title ?? "")' window=\(t.windowID) outlineWindowNumber=\(o.windowNumber) tagWindowNumber=\(g.windowNumber) selection=\(selectionDescription())")
+        if let d = Double(ProcessInfo.processInfo.environment["READALOUD_MAGIC_AUTOCLICK"] ?? "") {   // test hook: press the sparkles button after d seconds
+            DispatchQueue.main.asyncAfter(deadline: .now() + d) { if self.active, MagicCleaner.shared.state == .idle { MagicCleaner.shared.start(t) } }
+        }
         monitors = [NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] _ in self?.updateTag() } as Any,
                     NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] e in self?.updateTag(); return e } as Any]
         timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.poll() }
@@ -45,6 +50,8 @@ final class PickStart {
         guard active || tap != nil else { return }
         if let reason, active { appLog("pick-start: cancelled (\(reason))") }
         active = false; target = nil
+        MagicCleaner.shared.cancelRequest(quiet: true)
+        if reason != nil { MagicCleaner.shared.disarm() }
         timer?.invalidate(); timer = nil
         monitors.forEach { NSEvent.removeMonitor($0) }; monitors = []
         outline?.orderOut(nil); tag?.orderOut(nil); outline = nil; tag = nil
@@ -55,6 +62,7 @@ final class PickStart {
         guard active, let t = target else { return }
         var t2 = t; t2.frame = frame
         appLog("pick-start: " + (p.map { "click at \(Int($0.x)),\(Int($0.y)) (swallowed) selection=\(selectionDescription())" } ?? "Return → top of visible text"))
+        MagicCleaner.shared.armForRead(windowID: t.windowID)
         end(reason: nil)
         Reader.shared.startPicked(t2, at: p)
     }
@@ -62,6 +70,11 @@ final class PickStart {
     /// True when the click should be swallowed.
     fileprivate func clickEvent(_ p: CGPoint) -> Bool {
         guard active, let t = target else { return false }
+        if frame.contains(p), MagicCleaner.shared.hits(panelPoint(p)) {   // the sparkles button: an explicit, optional AI cleanup request
+            swallowUp = true
+            DispatchQueue.main.async { MagicCleaner.shared.start(t) }
+            return true
+        }
         if frame.contains(p), !Reader.pointInOwnWindow(p), Reader.topWindowID(at: p) == t.windowID {
             swallowUp = true
             DispatchQueue.main.async { self.finish(click: p) }
@@ -72,7 +85,7 @@ final class PickStart {
     }
 
     fileprivate func key(_ code: Int64) {
-        if code == 53 { end(reason: "Esc") } else { finish(click: nil) }
+        if code == 53 { if !MagicCleaner.shared.cancelRequest() { end(reason: "Esc") } } else { finish(click: nil) }
     }
 
     // MARK: Following the window
@@ -94,10 +107,14 @@ final class PickStart {
 
     private func place() { outline?.setFrame(appKitRect(frame.insetBy(dx: -Self.pad, dy: -Self.pad)), display: true) }
 
+    private func panelPoint(_ p: CGPoint) -> CGPoint { CGPoint(x: p.x - (frame.minX - Self.pad), y: p.y - (frame.minY - Self.pad)) }
+
     private func updateTag() {
         guard active, let tag else { return }
         let m = NSEvent.mouseLocation, primaryH = NSScreen.screens.first?.frame.height ?? 0
-        guard frame.contains(CGPoint(x: m.x, y: primaryH - m.y)) else { if tag.isVisible { tag.orderOut(nil) }; return }
+        let gp = CGPoint(x: m.x, y: primaryH - m.y)
+        MagicCleaner.shared.updateHover(panelPoint(gp))
+        guard frame.contains(gp), !MagicCleaner.shared.hover else { if tag.isVisible { tag.orderOut(nil) }; return }
         var o = NSPoint(x: m.x + 14, y: m.y - 14 - tag.frame.height)
         if let s = NSScreen.screens.first(where: { $0.frame.contains(m) }) {
             let v = s.visibleFrame
@@ -195,6 +212,8 @@ private func pickTapCallback(_ proxy: CGEventTapProxy, _ type: CGEventType, _ ev
 /// Pulsing accent outline around the window plus the hint chip near its bottom edge.
 private struct PickOutlineView: View {
     let reduceMotion: Bool
+    var magicAvailable = false
+    @ObservedObject var magic: MagicCleaner
     @State private var bright = false
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -209,6 +228,7 @@ private struct PickOutlineView: View {
                 key("↩"); Text("top")
                 dot
                 key("esc")
+                if magicAvailable { dot; MagicChipControl(magic: magic) }
             }
             .font(.system(size: 12, weight: .medium))
             .foregroundStyle(.primary)
@@ -218,7 +238,17 @@ private struct PickOutlineView: View {
             .shadow(color: .black.opacity(0.25), radius: 8, y: 2)
             .padding(.bottom, PickStart.pad + 18)
             .transaction { $0.animation = nil }
+            if magicAvailable {
+                VStack(spacing: 8) {
+                    if magic.state == .loading { MagicLoadingCard(reduceMotion: reduceMotion).transition(.opacity) }
+                    else if let n = magic.notice { MagicNoticeView(text: n).transition(.opacity) }
+                    else if magic.hover, magic.state == .idle { MagicTooltip().transition(.opacity.animation(.easeIn(duration: 0.15).delay(0.5))) }
+                }
+                .animation(.easeInOut(duration: 0.2), value: magic.state)
+                .padding(.bottom, PickStart.pad + 18 + 40)
+            }
         }
+        .coordinateSpace(name: "pickPanel")
         .onAppear { if !reduceMotion { bright = true } }
     }
     private var dot: some View { Text("·").foregroundStyle(.secondary) }

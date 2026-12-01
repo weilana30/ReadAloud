@@ -47,6 +47,8 @@ final class ReadAloudAppDelegate: NSObject, NSApplicationDelegate {
         if !args.contains("--skip-hk") { HotKeys.shared.register() }
         appLog("launch: AXIsProcessTrusted=\(AXTextSource.isTrusted(prompt: false)) screenRecording=\(CGPreflightScreenCaptureAccess())")
         if let i = args.firstIndex(of: "--pdf-dump"), i + 1 < args.count { PDFText.dump(args[i + 1]); exit(0) }
+        if args.contains("--selftest-magic") { MagicSelfTest.run() }
+        if let i = args.firstIndex(of: "--selftest-magic-real"), i + 1 < args.count { MagicSelfTest.runReal(dir: args[i + 1]) }
         if args.contains("--selftest-align") { exit(WordMapper.selfTestRepeats() ? 0 : 1) }
         if let i = args.firstIndex(of: "--read-app"), i + 1 < args.count {
             let name = args[i + 1]
