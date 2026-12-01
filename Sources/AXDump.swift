@@ -7,7 +7,7 @@ enum AXDump {
         var buf = ""
         func print(_ s: String) { buf += s + "\n" }
         let parts = spec.split(separator: ":", maxSplits: 1).map(String.init)
-        guard let app = NSWorkspace.shared.runningApplications.first(where: { $0.localizedName == parts[0] }) else { print("app not running"); exit(1) }
+        guard let app = NSWorkspace.shared.runningApplications.first(where: { $0.localizedName == parts[0] && ($0.processIdentifier == pid_t(ProcessInfo.processInfo.environment["RA_PID"] ?? "") || ProcessInfo.processInfo.environment["RA_PID"] == nil) }) else { print("app not running"); exit(1) }
         let el = AXUIElementCreateApplication(app.processIdentifier)
         func attr(_ e: AXUIElement, _ n: String) -> CFTypeRef? { var v: CFTypeRef?; return AXUIElementCopyAttributeValue(e, n as CFString, &v) == .success ? v : nil }
         func fr(_ e: AXUIElement) -> String {
@@ -42,8 +42,11 @@ enum AXDump {
             print(String(repeating: " ", count: d) + "\(attr(e, "AXRole") as? String ?? "")/\(attr(e, "AXSubrole") as? String ?? "") '\(attr(e, "AXRoleDescription") as? String ?? "")' t='\((attr(e, "AXTitle") as? String ?? "").prefix(30))' v='\(val)' id=\(attr(e, "AXDOMIdentifier") as? String ?? "") cl=\(cl) \(fr(e))")
             for k in (attr(e, "AXChildren") as? [AXUIElement]) ?? [] { dump(k, d + 1) }
         }
+        if ProcessInfo.processInfo.environment["RA_DUMP_ENABLE"] != nil { print("set EUI=\(AXUIElementSetAttributeValue(el, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue).rawValue) MAN=\(AXUIElementSetAttributeValue(el, "AXManualAccessibility" as CFString, kCFBooleanTrue).rawValue)"); Thread.sleep(forTimeInterval: Double(ProcessInfo.processInfo.environment["RA_DUMP_ENABLE"] ?? "") ?? 2) }
         var ws = (attr(el, "AXWindows") as? [AXUIElement]) ?? []; if ws.isEmpty, let f = attr(el, "AXFocusedWindow") { ws = [f as! AXUIElement] }; print("windows=\(ws.count) pid=\(app.processIdentifier) trusted=\(AXTextSource.isTrusted(prompt: false))")
-        for w in ws where parts.count < 2 || (attr(w, "AXTitle") as? String ?? "").contains(parts[1]) { dump(w, 0) }
+        for w in ws { print("window frame=\(fr(w))") }   // titles of other windows are not printed
+        // "App:title part" or "App:@[x,y wxh]" (a window frame as printed above); no filter = nothing is dumped (never dump unrelated windows).
+        for w in ws where parts.count >= 2 && ((attr(w, "AXTitle") as? String ?? "").contains(parts[1]) || (parts[1].hasPrefix("@") && fr(w) == String(parts[1].dropFirst()))) { dump(w, 0) }
         if let out { try? buf.write(toFile: out, atomically: true, encoding: .utf8) } else { Swift.print(buf) }; fflush(stdout); exit(0)
     }
 }

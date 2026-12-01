@@ -160,10 +160,15 @@ final class Reader: ObservableObject {
     func readApp(named spec: String) {
         let parts = spec.split(separator: ":", maxSplits: 1).map(String.init)
         let name = parts[0]
-        guard let app = NSWorkspace.shared.runningApplications.first(where: { $0.localizedName == name }),
-              let t = Reader.windowForApp(pid: app.processIdentifier, name: name, bundle: app.bundleIdentifier, titleContains: parts.count > 1 ? parts[1] : nil, anySpace: true) else {
-            appLog("read-app: no window for \(name)"); return
+        let want = parts.count > 1 ? parts[1] : nil
+        // Several processes may share the name (a separate test instance); with a title, the process that has such a window is the one.
+        var found: ReadTarget?
+        let only = pid_t(ProcessInfo.processInfo.environment["RA_PID"] ?? "")   // debug: a separate Firefox test instance (its CG window title may be empty)
+        for app in NSWorkspace.shared.runningApplications where app.localizedName == name && (only == nil || app.processIdentifier == only) {
+            if let t = Reader.windowForApp(pid: app.processIdentifier, name: name, bundle: app.bundleIdentifier, titleContains: want, anySpace: true) { found = t; break }
         }
+        guard let t = found else { appLog("read-app: no window for \(spec)"); return }
+        AXTextSource.strictWindow = parts.count > 1; AXTextSource.strictTitle = want
         start(t, useSaved: true)
     }
 
@@ -179,7 +184,7 @@ final class Reader: ObservableObject {
     func cancel() {
         gen += 1; confirming = false; turnDeferred = false; target = nil; timer?.invalidate(); timer = nil; fetching = false; moving = false; holding = false; advanceOnAppend = false
         readingApp = nil; pageNo = nil; isBookLike = false; Highlight.shared.clear(); Reader.resetBook(); lastStarted = nil
-        followMode = false; followLast = nil; Reader.followWeb = nil; fs.reset()
+        followMode = false; followLast = nil; Reader.followWeb = nil; fs.reset(); AXFirefox.restore(); AXFirefox.reset()
     }
 
     /// Full stop (control bar close): speech, monitoring, prefetch, highlight and loaded text are all dropped. Saved positions are kept.
