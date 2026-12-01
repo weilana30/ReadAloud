@@ -18,14 +18,6 @@ enum AXWebContent {
         var stoppedAtReferences = false
     }
 
-    private static let skipRoles: Set<String> = ["AXImage", "AXButton", "AXMenuButton", "AXPopUpButton", "AXCheckBox", "AXRadioButton", "AXTextField",
-        "AXTextArea", "AXComboBox", "AXSlider", "AXProgressIndicator", "AXToolbar", "AXMenu", "AXMenuBar", "AXMenuItem", "AXListMarker", "AXScrollBar",
-        "AXSearchField", "AXTabGroup", "AXDisclosureTriangle", "AXIncrementor", "AXLevelIndicator"]
-    private static let skipSubroles: Set<String> = ["AXLandmarkNavigation", "AXLandmarkBanner", "AXLandmarkContentInfo", "AXLandmarkComplementary",
-        "AXLandmarkSearch", "AXApplicationDialog", "AXApplicationAlertDialog", "AXSearchField", "AXDocumentNote"]
-    private static let inlineDescriptions: Set<String> = ["text", "emphasis", "strong", "code", "mark", "insertion", "deletion", "subscript", "superscript",
-        "abbreviation", "time", "inline", "span", "link"]
-    private static let junkNames = try! NSRegularExpression(pattern: "cookie|consent|gdpr|onetrust|newsletter|advert|breadcrumb|toolbar|paywall", options: .caseInsensitive)
     private static let citation = try! NSRegularExpression(pattern: "\\s*\\[\\s*\\d+(?:\\s*[–—\\-,]\\s*\\d+)*\\s*\\]")
     /// Section numbers in front of a heading ("2.1 Methods", "3. Results", "IV. Discussion"): the splitter would speak them as a sentence of their own.
     private static let headingNumber = try! NSRegularExpression(pattern: "^\\s*(?:\\d+(?:\\.\\d+)*[.)]?|[IVX]+\\.)\\s+(?=\\p{L})")
@@ -39,17 +31,18 @@ enum AXWebContent {
         var visited = 0
         guard let web = findWebArea(window, depth: 0, visited: &visited), let wf = AXTextSource.frame(of: web) else { return nil }
         let vp = viewport(web: web) ?? wf
-        var root = web
-        visited = 0
-        if let m = findContentRoot(web, depth: 0, visited: &visited) { root = m }
         var st = State()
-        walk(root, depth: 0, block: 0, heading: false, link: false, inList: false, st: &st)
+        if let tree = AXWebScore.build(web: web) {
+            for r in AXWebScore.contentRoots(tree) { walk(r, block: 0, heading: false, link: false, inList: false, st: &st) }
+        }
         var paras = assemble(st)
+        paras = dropSideColumns(paras)
         var stopped = false
         if stopAtReferences, let i = paras.firstIndex(where: { isStopHeading($0) }) {
             appLog("web: stopping at heading '\(paras[i].0.text)' (\(paras.count - i) paragraphs after it skipped)")
             paras = Array(paras[..<i]); stopped = true
         }
+        appLog("web-content: \(paras.count) paragraphs: " + paras.prefix(40).map { "[" + $0.0.text.split(separator: " ").prefix(4).joined(separator: " ") + ($0.heading ? " (h)" : "") + "]" }.joined(separator: " "))
         return Page(paras: paras.map(\.0), web: web, viewport: vp, stoppedAtReferences: stopped)
     }
 
@@ -93,92 +86,53 @@ enum AXWebContent {
         return best?.0
     }
 
-    /// The page's main landmark, else its largest article; nil if the page has neither.
-    private static func findContentRoot(_ web: AXUIElement, depth: Int, visited: inout Int) -> AXUIElement? {
-        var main: AXUIElement?, articles: [AXUIElement] = []
-        func scan(_ el: AXUIElement, _ d: Int) {
-            guard d < 40, visited < limit, main == nil else { return }
-            visited += 1
-            let sub = AXTextSource.attr(el, kAXSubroleAttribute) as? String ?? ""
-            let role = AXTextSource.attr(el, kAXRoleAttribute) as? String ?? ""
-            if sub == "AXLandmarkMain" || (role == "AXGroup" && (AXTextSource.attr(el, kAXRoleDescriptionAttribute) as? String)?.lowercased() == "main") { main = el; return }
-            if sub == "AXDocumentArticle" { articles.append(el); return }
-            if skipRoles.contains(role) || role == "AXStaticText" { return }
-            if sub == "AXLandmarkNavigation" || sub == "AXLandmarkBanner" || sub == "AXLandmarkContentInfo" { return }
-            for k in (AXTextSource.attr(el, kAXChildrenAttribute) as? [AXUIElement]) ?? [] { scan(k, d + 1) }
-        }
-        scan(web, 0)
-        if let main { return main }
-        return articles.max { (AXTextSource.frame(of: $0)?.height ?? 0) < (AXTextSource.frame(of: $1)?.height ?? 0) }
-    }
-
     // MARK: Walk
 
     private struct Leaf { let el: AXUIElement; let raw: String; let frame: CGRect; let block: Int; let heading: Bool; let link: Bool }
-    private struct State { var leaves: [Leaf] = []; var nextBlock = 1; var visited = 0 }
+    private struct State { var leaves: [Leaf] = []; var nextBlock = 1; var skipLevel: Int?; var skipShort = false; var logged = 0 }
 
-    private static func walk(_ el: AXUIElement, depth: Int, block: Int, heading: Bool, link: Bool, inList: Bool, st: inout State) {
-        guard depth < 60, st.visited < limit else { return }
-        st.visited += 1
-        let role = AXTextSource.attr(el, kAXRoleAttribute) as? String ?? ""
-        let sub = AXTextSource.attr(el, kAXSubroleAttribute) as? String ?? ""
-        if skipRoles.contains(role) || skipSubroles.contains(sub) { return }
-        if let hidden = AXTextSource.attr(el, "AXHidden") as? Bool, hidden { return }
-        for name in ["AXDOMIdentifier", "AXDOMClassList"] {
-            let v = AXTextSource.attr(el, name)
-            let s = (v as? String) ?? (v as? [String])?.joined(separator: " ") ?? ""
-            if !s.isEmpty, junkNames.firstMatch(in: s, range: NSRange(location: 0, length: (s as NSString).length)) != nil { return }
-        }
-        if role == "AXStaticText" {
-            if sub == "AXSuperscript" || sub == "AXSubscript" { return }
-            var text = AXTextSource.attr(el, kAXValueAttribute) as? String
-            if (text ?? "").isEmpty { text = AXTextSource.attr(el, kAXTitleAttribute) as? String }
-            if let text, !text.isEmpty, let f = AXTextSource.frame(of: el) {
-                st.leaves.append(Leaf(el: el, raw: text, frame: f, block: block, heading: heading, link: link))
-            }
+    private static func dropLog(_ what: String, _ n: WNode, _ st: inout State) {
+        guard st.logged < 40 else { return }
+        st.logged += 1
+        appLog("web-content: dropped (\(what)) \(n.label())")
+    }
+
+    private static func walk(_ n: WNode, block: Int, heading: Bool, link: Bool, inList: Bool, st: inout State) {
+        if n.isStatic {
+            if st.skipLevel == nil { st.leaves.append(Leaf(el: n.el, raw: n.text, frame: n.frame, block: block, heading: heading, link: link)) }
             return
         }
         var block = block, heading = heading, link = link, inList = inList
-        if role == "AXLink" { link = true }
-        else if role == "AXHeading" { block = newBlock(&st); heading = true }
-        else if role == "AXList" {
-            if linkDensity(el) >= 0.6 { return }   // navigation menu, "Related articles", reference list of links
+        if n.isLink { link = true }
+        else if n.isHeading {
+            let t = n.allTextLive.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lv = n.level == 0 ? 2 : n.level
+            let kind = AXWebScore.junkHeadingKind(t)
+            if kind > 0 { st.skipLevel = lv; st.skipShort = kind == 2; dropLog(kind == 1 ? "junk heading + rest of section" : "teaser heading", n, &st); return }
+            if let sl = st.skipLevel { if lv <= sl { st.skipLevel = nil; st.skipShort = false } else { return } }
+            block = newBlock(&st); heading = true
+        } else if n.role == "AXList" {
+            if n.linkDensity >= 0.6 { dropLog("link list", n, &st); return }   // navigation menu, "Related articles", reference list of links
             block = newBlock(&st); inList = true
-        } else if isBlock(el, role: role) { block = newBlock(&st) }
-        else if role == "AXListMarker" { return }
-        for k in (AXTextSource.attr(el, kAXChildrenAttribute) as? [AXUIElement]) ?? [] {
-            walk(k, depth: depth + 1, block: block, heading: heading, link: link, inList: inList, st: &st)
+        } else if AXWebScore.isBlock(n) {
+            if !heading, !n.hasHeading, !n.inTitleBlock, n.liveText > 0, n.liveText <= 800, n.linkDensity >= 0.6, n.role == "AXGroup" || n.role == "AXArticle" { dropLog("link block", n, &st); return }
+            block = newBlock(&st)
+            if !heading, n.liveBlocks == 0 {
+                let t = n.allTextLive.trimmingCharacters(in: .whitespacesAndNewlines)
+                if st.skipShort {
+                    if n.liveText >= 200, n.linkDensity < 0.5 { st.skipLevel = nil; st.skipShort = false } else { dropLog("teaser block", n, &st); return }
+                }
+                if st.skipLevel == nil, AXWebScore.isLabelPara(t) || (AXWebScore.isRelatedPara(t) && n.liveText < 240 && n.liveLink > 0)
+                    || (n.liveText <= 220 && AXWebScore.isPromoPara(t)) { dropLog("ad/promo line", n, &st); return }
+            }
+        }
+        for k in n.kids {
+            if k.dead != nil { if st.skipLevel == nil { dropLog(k.dead!, k, &st) }; continue }
+            walk(k, block: block, heading: heading, link: link, inList: inList, st: &st)
         }
     }
 
     private static func newBlock(_ st: inout State) -> Int { st.nextBlock += 1; return st.nextBlock }
-
-    private static func isBlock(_ el: AXUIElement, role: String) -> Bool {
-        if role == "AXLink" || role == "AXStaticText" { return false }
-        if role == "AXGroup" {
-            let d = (AXTextSource.attr(el, kAXRoleDescriptionAttribute) as? String)?.lowercased() ?? "group"
-            return !inlineDescriptions.contains(d)
-        }
-        return true
-    }
-
-    /// Fraction of the text under `el` that sits inside links (cheap bounded walk).
-    private static func linkDensity(_ el: AXUIElement) -> Double {
-        var total = 0, links = 0, n = 0
-        func go(_ e: AXUIElement, _ inLink: Bool, _ d: Int) {
-            guard d < 12, n < 400 else { return }
-            n += 1
-            let role = AXTextSource.attr(e, kAXRoleAttribute) as? String ?? ""
-            if role == "AXStaticText" {
-                let c = (AXTextSource.attr(e, kAXValueAttribute) as? String ?? "").count
-                total += c; if inLink { links += c }
-                return
-            }
-            for k in (AXTextSource.attr(e, kAXChildrenAttribute) as? [AXUIElement]) ?? [] { go(k, inLink || role == "AXLink", d + 1) }
-        }
-        go(el, false, 0)
-        return total == 0 ? 0 : Double(links) / Double(total)
-    }
 
     // MARK: Paragraphs
 
@@ -217,6 +171,28 @@ enum AXWebContent {
             // A lone link ("Download PDF", "Cite this article", "Next") is page furniture, not content.
             if !heading, links == 1, words <= 8, Double(linkChars) >= 0.9 * Double(t.count) { continue }
             out.append((AXChunk(text: t, frame: frame, parts: parts), heading))
+        }
+        return out
+    }
+
+    /// Flat AX trees hide wrapper divs, so sidebars show up only by position: when the long paragraphs sit in one column, blocks that lie
+    /// entirely beside that column (right-hand sidebar, left-hand table of contents) are dropped.
+    private static func dropSideColumns(_ paras: [(AXChunk, heading: Bool)]) -> [(AXChunk, heading: Bool)] {
+        let long = paras.filter { !$0.heading && $0.0.text.count >= 120 }
+        let total = long.reduce(0) { $0 + $1.0.text.count }
+        guard total > 0 else { return paras }
+        var weight: [Int: Int] = [:]
+        for p in long { weight[Int((p.0.frame.minX / 40).rounded()), default: 0] += p.0.text.count }
+        guard let (key, w) = weight.max(by: { $0.value < $1.value }), Double(w) >= 0.6 * Double(total) else { return paras }
+        let col = long.filter { Int(($0.0.frame.minX / 40).rounded()) == key }.map(\.0.frame).reduce(CGRect.null) { $0.union($1) }
+        var out: [(AXChunk, heading: Bool)] = []
+        for p in paras {
+            let f = p.0.frame
+            if f.minX >= col.maxX - 4 || f.maxX <= col.minX + 4 {
+                appLog("web-content: dropped (off-column x=\(Int(f.minX))..\(Int(f.maxX)), column \(Int(col.minX))..\(Int(col.maxX))) \"\(p.0.text.split(separator: " ").prefix(7).joined(separator: " "))\"")
+                continue
+            }
+            out.append(p)
         }
         return out
     }
