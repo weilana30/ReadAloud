@@ -7,7 +7,7 @@ CONTENTS="$APP/Contents"
 SIGN_NAME="ReadAloud Local Signing"
 
 # Add more frameworks here as needed (e.g. -framework AVFoundation).
-FRAMEWORKS=(-framework SwiftUI -framework AppKit -framework AVFoundation -framework NaturalLanguage -framework ScreenCaptureKit -framework Vision -framework CoreGraphics -framework ServiceManagement -framework MediaPlayer)
+FRAMEWORKS=(-framework SwiftUI -framework AppKit -framework AVFoundation -framework NaturalLanguage -framework ScreenCaptureKit -framework Vision -framework CoreGraphics -framework ServiceManagement -framework MediaPlayer -framework PDFKit)
 
 rm -rf "$APP"
 mkdir -p "$CONTENTS/MacOS"

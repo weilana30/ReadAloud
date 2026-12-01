@@ -61,6 +61,14 @@ extension Reader {
             TL.mark("capture")
             return paras.isEmpty ? nil : Chunk(paras: paras, frames: paras.map { _ in nil }, source: ocr ? "ocr" : "ax")
         }
+        // Preview showing a PDF file: read the file itself (cleaned of headers, footnotes, references...) instead of the screen.
+        if ProcessInfo.processInfo.environment["READALOUD_FORCE_OCR"] == nil, PDFText.isCandidate(t) {
+            switch PDFText.chunk(t) {
+            case .chunk(let c): return c
+            case .empty(let why): fetchIssue = why; return nil
+            case .unavailable: break
+            }
+        }
         if ProcessInfo.processInfo.environment["READALOUD_FORCE_OCR"] == nil {
             switch await webChunk(t, after: followAfter) {
             case .chunk(let c): return c
@@ -169,6 +177,7 @@ extension Reader {
             let period = Double(ProcessInfo.processInfo.environment["READALOUD_FAKE_NOISE"] ?? "") ?? 0
             return Fingerprint(pixels: nil, text: "fake\(fakeIndex)" + (period > 0 ? "~\(Int(Date().timeIntervalSince1970 / period))" : ""))
         }
+        if source == "ax", let f = PDFText.fingerprint(t) { return f }   // Preview PDF read from its file
         if source == "ax", let w = followWeb {   // scrolling web page: the page's top edge is the position
             return Fingerprint(pixels: nil, text: AXWebContent.webY(w).map { "web\(Int($0))" } ?? "")
         }
@@ -185,6 +194,7 @@ extension Reader {
 
     /// Fingerprint of an already fetched AX chunk (same format as fingerprint(), without walking the tree again).
     static func axFingerprint(_ c: Chunk) -> Fingerprint {
+        if let tag = c.tag { return Fingerprint(pixels: nil, text: tag) }
         if let raw = c.raw { return bookFingerprint(raw) }
         if let w = c.follow?.web { return Fingerprint(pixels: nil, text: AXWebContent.webY(w).map { "web\($0 == 0 ? 0 : Int($0))" } ?? "") }
         if fakePages { return Fingerprint(pixels: nil, text: "fake\(fakeIndex)") }
