@@ -126,11 +126,12 @@ final class Reader: ObservableObject {
         speaker?.warmUp()
         speaker?.statusMessage = "Reading \(t0.appName)…"
         Task.detached {
-            guard let t = Reader.currentWindow(t0), let c = await Reader.fetchChunk(t) else {
+            guard let t = Reader.currentWindow(t0), let c0 = await Reader.fetchChunk(t) else {
                 let why = Reader.fetchIssue
                 DispatchQueue.main.async { if g == self.gen { self.target = nil; self.fail(why); appLog("read: \(why) (\(t0.appName))") } }
                 return
             }
+            let c = MagicCleaner.shared.apply(c0, target: t)   // optional AI cleanup (only after an explicit click on the sparkles button)
             let fp = await Reader.fingerprint(t, source: c.source)
             let wi = Reader.hitWord(p, words: c.words, pid: t.pid) ?? Reader.firstWordBelow(p, words: c.words)
             DispatchQueue.main.async {
@@ -208,11 +209,12 @@ final class Reader: ObservableObject {
         speaker?.warmUp()
         speaker?.statusMessage = "Reading \(t0.appName)…"
         Task.detached {
-            guard let t = Reader.currentWindow(t0), let c = await Reader.fetchChunk(t, words: false) else {
+            guard let t = Reader.currentWindow(t0), let c0 = await Reader.fetchChunk(t, words: false) else {
                 let why = Reader.fetchIssue
                 DispatchQueue.main.async { if g == self.gen { self.target = nil; self.fail(why); appLog("read: \(why) (\(t0.appName))") } }
                 return
             }
+            let c = MagicCleaner.shared.apply(c0, target: t)
             let fp = await Reader.fingerprint(t, source: c.source)
             DispatchQueue.main.async { if g == self.gen { self.target = t; self.begin(c, fp: fp, useSaved: useSaved) } }
         }
