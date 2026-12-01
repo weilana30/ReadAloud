@@ -19,12 +19,15 @@ struct ChunkMeta {
     var lastWord = ""
     var para = 0                 // paragraph number (queue-wide), for fetching ahead
     var wordStart = 0            // index in `words` where this sentence begins (sequential alignment; disambiguates repeats)
+    var anchor: ScrollTracker.Sample?   // see Chunk.anchor
     var clip: CGRect?            // visible part of a scrolling page (highlight is drawn inside it only)
 }
 typealias QItem = (text: String, para: Int, frame: CGRect?, partial: Bool)
 
 /// `words`/`win`: on-screen word boxes (or AX elements) and the window frame they were captured in, for word highlighting.
-struct Chunk { var paras: [String]; var frames: [CGRect?]; var source: String; var words: [SourceWord] = []; var win: CGRect = .zero; var follow: FollowInfo?; var raw: String? = nil; var tag: String? = nil; var pdfEnd: [Int]? = nil }
+struct Chunk { var paras: [String]; var frames: [CGRect?]; var source: String; var words: [SourceWord] = []; var win: CGRect = .zero; var follow: FollowInfo?; var raw: String? = nil; var tag: String? = nil; var pdfEnd: [Int]? = nil
+    var anchor: ScrollTracker.Sample?   // scrolling PDF read from its file: where page and window were when the (static) word boxes were computed
+}
 /// A chunk read from a scrolling web page ("follow along" mode): the page's AXWebArea (its y is the scroll position), the visible rectangle,
 /// and where this chunk ended in the page's paragraph list (the next fetch continues after it).
 struct FollowInfo { let web: AXUIElement; let viewport: CGRect; var last: (norm: String, index: Int)? }
@@ -222,6 +225,7 @@ final class Reader: ObservableObject {
         lastSource = c.source; lastFP = fp
         followMode = c.follow != nil; followLast = c.follow?.last; Reader.followWeb = c.follow?.web
         fs.reset(); fs.web = c.follow?.web; fs.viewport = c.follow?.viewport ?? .zero
+        if followMode { startFollowTracking(t) }
         var items = ingest(c, first: true).items
         var lead: [String] = []
         guard !items.isEmpty else { fail("Nothing to read here"); return }
@@ -258,7 +262,7 @@ final class Reader: ObservableObject {
         meta += items.enumerated().map { (n, it) in
             let last = WordMapper.tokenize(it.text).last { !$0.norm.isEmpty }
             return ChunkMeta(norm: Reader.norm(it.text), source: c.source, chunk: chunkNo, frame: it.frame, words: c.words, win: c.win,
-                             text: it.text, partial: it.partial, lastLoc: last?.range.location, lastWord: last?.text ?? "", para: it.para, wordStart: st[n], clip: c.follow?.viewport)
+                             text: it.text, partial: it.partial, lastLoc: last?.range.location, lastWord: last?.text ?? "", para: it.para, wordStart: st[n], anchor: c.anchor, clip: c.follow?.viewport)
         }
     }
 
@@ -330,7 +334,7 @@ final class Reader: ObservableObject {
         if m.chunk != lastStartedChunk { lastStartedChunk = m.chunk; hlLagStart = Date(); hlLagChunk = m.chunk }
         UserDefaults.standard.set(["s": text, "i": i], forKey: posKey(t))
         if followMode || (!fetching && m.chunk == onScreenChunk) {   // a scrolling page keeps all fetched text on screen (live AX frames)
-            Highlight.shared.begin(id: i, sentence: text, words: m.words, win: m.win, windowID: t.windowID, frame: m.frame, clip: m.clip, wordStart: m.wordStart)
+            Highlight.shared.begin(id: i, sentence: text, words: m.words, win: m.win, windowID: t.windowID, frame: m.frame, clip: m.clip, wordStart: m.wordStart, anchor: m.anchor)
         } else { Highlight.shared.clear() }   // page is being turned / content on screen is not this sentence's page
         if followMode, autoTurnPages, !fetching, !ended, !holding, let lastPara = meta.last?.para, lastPara - m.para <= 2 { prefetchFollow("within 2 paragraphs of the end") }
     }
