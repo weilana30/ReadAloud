@@ -9,6 +9,7 @@ extension Reader {
             guard let txt = try? String(contentsOfFile: "\(dir)/\(min(fakeIndex + 1, 99)).txt") else { return nil }
             return txt.components(separatedBy: "\n\n").filter { !$0.isEmpty }
         }
+        if PDFText.active, PDFText.isCandidate(t) { return PDFText.peekNext(t) }
         let ax = AXTextSource.textBelowVisible(pid: t.pid, windowTitle: t.title, windowFrame: t.frame)
         guard ax.reduce(0, { $0 + $1.text.split(whereSeparator: \.isWhitespace).count }) >= 15 else { return nil }
         return ax.map(\.text)

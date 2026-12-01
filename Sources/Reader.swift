@@ -24,7 +24,7 @@ struct ChunkMeta {
 typealias QItem = (text: String, para: Int, frame: CGRect?, partial: Bool)
 
 /// `words`/`win`: on-screen word boxes (or AX elements) and the window frame they were captured in, for word highlighting.
-struct Chunk { var paras: [String]; var frames: [CGRect?]; var source: String; var words: [SourceWord] = []; var win: CGRect = .zero; var follow: FollowInfo?; var raw: String? = nil }
+struct Chunk { var paras: [String]; var frames: [CGRect?]; var source: String; var words: [SourceWord] = []; var win: CGRect = .zero; var follow: FollowInfo?; var raw: String? = nil; var tag: String? = nil; var pdfEnd: [Int]? = nil }
 /// A chunk read from a scrolling web page ("follow along" mode): the page's AXWebArea (its y is the scroll position), the visible rectangle,
 /// and where this chunk ended in the page's paragraph list (the next fetch continues after it).
 struct FollowInfo { let web: AXUIElement; let viewport: CGRect; var last: (norm: String, index: Int)? }
@@ -252,6 +252,7 @@ final class Reader: ObservableObject {
     }
 
     func register(_ items: [QItem], _ c: Chunk, starts: [Int]? = nil, lead: [String] = []) {
+        PDFText.commit(c)
         if chunkLead[chunkNo] == nil { chunkLead[chunkNo] = lead }
         let st = starts ?? Reader.sentenceStarts(items.map(\.text), words: c.words, lead: lead)
         meta += items.enumerated().map { (n, it) in
@@ -373,6 +374,7 @@ final class Reader: ObservableObject {
         if followMode { prefetchFollow("requested"); return }
         guard let t0 = target else { return }
         fetching = true; turnAt = Date()
+        PDFText.advance = PDFText.active   // a PDF read from its file continues after the last queued line
         TL.begin("turn"); speaker?.prepareForTurn()
         Highlight.shared.clear()
         let g = gen, book = lastSource == "axbook", oldRaw = Reader.bookRaw, ocr = lastSource == "ocr", before = lastFP?.pixels, oldText = lastFP?.text
