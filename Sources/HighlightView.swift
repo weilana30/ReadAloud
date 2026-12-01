@@ -51,11 +51,40 @@ final class HighlightView: NSView {
         CATransaction.commit()
     }
 
-    func update(sentence: [CGRect], word: [CGRect], origin: CGPoint, height: CGFloat) {
+    /// Re-expresses the layers for a new shift: the layers (placed for scroll shift `old`) move by the difference, the transform becomes `new`,
+    /// so nothing moves on screen and later updates (rects read at the new position) do not animate across the difference.
+    func retarget(from old: CGFloat, to new: CGFloat) {
+        let d = new - old
+        if d != 0 {
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            for l in layer?.sublayers ?? [] {
+                for k in ["glide-bounds", "glide-position", "glide-cornerRadius"] { l.removeAnimation(forKey: k) }
+                l.position = CGPoint(x: l.position.x, y: l.position.y + d)
+            }
+            target = target.offsetBy(dx: 0, dy: d)
+            sentenceKey = sentenceKey.map { $0.offsetBy(dx: 0, dy: d) }
+            CATransaction.commit()
+        }
+        setScrollShift(new)
+    }
+
+    private let clipMask = CALayer()
+    private var clipKey: CGRect?
+    private func setClip(_ r: CGRect?) {
+        guard r != clipKey else { return }
+        clipKey = r
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        if let r { clipMask.backgroundColor = NSColor.white.cgColor; clipMask.frame = r; layer?.mask = clipMask } else { layer?.mask = nil }
+        CATransaction.commit()
+    }
+
+    func update(sentence: [CGRect], word: [CGRect], origin: CGPoint, height: CGFloat, clip: CGRect? = nil) {
+        setClip(clip)
         let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         func local(_ r: CGRect) -> CGRect { CGRect(x: r.minX - origin.x, y: height - (r.maxY - origin.y), width: r.width, height: r.height) }
         let s = sentence.map { local($0).insetBy(dx: -3, dy: -2) }
-        if s != sentenceKey { setSentence(s); sentenceKey = s }
+        let same = s.count == sentenceKey.count && zip(s, sentenceKey).allSatisfy { abs($0.minX - $1.minX) < 1.5 && abs($0.minY - $1.minY) < 1.5 && abs($0.width - $1.width) < 1.5 && abs($0.height - $1.height) < 1.5 }
+        if !same { setSentence(s); sentenceKey = s }
         if let w = word.first { movePill(to: local(w).insetBy(dx: -5, dy: 2), reduce: reduce) } else { hidePill(reduce: reduce) }
     }
 

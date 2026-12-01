@@ -204,6 +204,7 @@ final class ReadAloudAppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+        if let i = args.firstIndex(of: "--debug-track"), i + 1 < args.count { TrackDebug.run(spec: args[i + 1]) }
         if let i = args.firstIndex(of: "--dump-tree"), i + 1 < args.count {
             let spec = args[i + 1], out = i + 2 < args.count ? args[i + 2] : nil
             DispatchQueue.global().async { AXDump.run(spec: spec, out: out) }

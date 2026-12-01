@@ -64,7 +64,7 @@ extension Reader {
         // Preview showing a PDF file: read the file itself (cleaned of headers, footnotes, references...) instead of the screen.
         if ProcessInfo.processInfo.environment["READALOUD_FORCE_OCR"] == nil, PDFText.isCandidate(t) {
             switch PDFText.chunk(t) {
-            case .chunk(let c): return c
+            case .chunk(var c): PreviewScroll.makeFollowing(&c, t); return c
             case .empty(let why): fetchIssue = why; return nil
             case .unavailable: break
             }
@@ -289,6 +289,7 @@ extension Reader {
             AXWebContent.enableChromiumAccessibility(pid: t.pid)
             for _ in 0..<4 where page == nil { try? await Task.sleep(nanoseconds: 350_000_000); page = AXTextSource.webPage(pid: t.pid, windowTitle: t.title, windowFrame: t.frame) }
         }
+        if page == nil, !bookIDs.contains(bid) { page = PreviewScroll.page(pid: t.pid, windowTitle: t.title, windowFrame: t.frame) }   // PDF in Preview: scrolling document
         guard let page else { return .notWeb }
         let paras = page.paras, vp = page.viewport
         let total = paras.reduce(0) { $0 + $1.text.split(whereSeparator: \.isWhitespace).count }
