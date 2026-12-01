@@ -18,9 +18,11 @@ enum AXWebContent {
         var stoppedAtReferences = false
     }
 
-    private static let citation = try! NSRegularExpression(pattern: "\\s*\\[\\s*\\d+(?:\\s*[–—\\-,]\\s*\\d+)*\\s*\\]")
+    private static let citation = try! NSRegularExpression(pattern: "\\s*\\[\\s*(?:\\d+(?:\\s*[–—\\-,]\\s*\\d+)*)?\\s*\\]")
     /// Section numbers in front of a heading ("2.1 Methods", "3. Results", "IV. Discussion"): the splitter would speak them as a sentence of their own.
     private static let headingNumber = try! NSRegularExpression(pattern: "^\\s*(?:\\d+(?:\\.\\d+)*[.)]?|[IVX]+\\.)\\s+(?=\\p{L})")
+    /// Gecko exposes the number of a heading ("1 ", "2.1") as a text leaf of its own, in front of the heading's words.
+    private static let headingNumberOnly = try! NSRegularExpression(pattern: "^\\s*(?:\\d+(?:\\.\\d+)*[.)]?|[IVX]+\\.)\\s*$")
     private static let digitsOnly = try! NSRegularExpression(pattern: "^[\\s\\d,.;–—\\-*†‡§]+$")
     private static let limit = 25000
 
@@ -37,17 +39,26 @@ enum AXWebContent {
         }
         var paras = assemble(st)
         paras = dropSideColumns(paras)
+        // Page furniture in front of the title (journal citation line, date, breadcrumb): the article starts at its first heading.
+        if let h = paras.firstIndex(where: { $0.heading }), h > 0, h <= 4, paras[..<h].allSatisfy({ $0.0.text.count < 200 }) {
+            appLog("web-content: dropped \(h) paragraph(s) in front of the title '\(paras[h].0.text.prefix(40))'")
+            paras = Array(paras[h...])
+        }
         var stopped = false
         if stopAtReferences, let i = paras.firstIndex(where: { isStopHeading($0) }) {
             appLog("web: stopping at heading '\(paras[i].0.text)' (\(paras.count - i) paragraphs after it skipped)")
             paras = Array(paras[..<i]); stopped = true
         }
         appLog("web-content: \(paras.count) paragraphs: " + paras.prefix(40).map { "[" + $0.0.text.split(separator: " ").prefix(4).joined(separator: " ") + ($0.heading ? " (h)" : "") + "]" }.joined(separator: " "))
+        if AXFirefox.isFirefox(element: web) { AXFirefox.setCandidates(paras.map(\.0)) }
         return Page(paras: paras.map(\.0), web: web, viewport: vp, stoppedAtReferences: stopped)
     }
 
     /// Scroll position probe: the page's top edge in screen coordinates (decreases as the page scrolls down).
-    static func webY(_ web: AXUIElement) -> CGFloat? { AXTextSource.frame(of: web)?.minY }
+    static func webY(_ web: AXUIElement) -> CGFloat? {
+        if AXFirefox.isFirefox(element: web) { return AXFirefox.anchorY() }   // Gecko: the web area frame does not move with the page
+        return AXTextSource.frame(of: web)?.minY   // Gecko: the web area has no frame; the page's first text element moves with the page instead
+    }
 
     /// The scroll area that contains the web area = the visible page rectangle.
     static func viewport(web: AXUIElement) -> CGRect? {
@@ -148,7 +159,8 @@ enum AXWebContent {
             for (gi, l) in group.enumerated() {
                 let ns = l.raw as NSString
                 var cites = citation.matches(in: l.raw, range: NSRange(location: 0, length: ns.length)).map(\.range)
-                if gi == 0, l.heading, let m = headingNumber.firstMatch(in: l.raw, range: NSRange(location: 0, length: ns.length)) { cites.insert(m.range, at: 0) }
+                if gi == 0, l.heading, group.count > 1, let m = headingNumberOnly.firstMatch(in: l.raw, range: NSRange(location: 0, length: ns.length)) { cites.insert(m.range, at: 0) }
+                else if gi == 0, l.heading, let m = headingNumber.firstMatch(in: l.raw, range: NSRange(location: 0, length: ns.length)) { cites.insert(m.range, at: 0) }
                 if l.link, digitsOnly.firstMatch(in: l.raw, range: NSRange(location: 0, length: ns.length)) != nil {   // "12" / "3,4" footnote links
                     parts.append(AXPart(el: l.el, text: l.raw, offset: 0, frame: l.frame, skip: [NSRange(location: 0, length: ns.length)])); continue
                 }
@@ -168,6 +180,7 @@ enum AXWebContent {
             guard t.contains(where: { $0.isLetter || $0.isNumber }), !frame.isNull else { continue }
             let words = t.split(separator: " ").count
             let heading = group[0].heading
+            if heading, headingNumberOnly.firstMatch(in: t, range: NSRange(location: 0, length: (t as NSString).length)) != nil { continue }   // "1" of "1 Introduction" (own block in Gecko)
             // A lone link ("Download PDF", "Cite this article", "Next") is page furniture, not content.
             if !heading, links == 1, words <= 8, Double(linkChars) >= 0.9 * Double(t.count) { continue }
             out.append((AXChunk(text: t, frame: frame, parts: parts), heading))

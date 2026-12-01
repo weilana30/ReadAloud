@@ -29,6 +29,7 @@ final class ScrollTracker {
     private let queue = DispatchQueue(label: "readaloud.track", qos: .userInteractive)
     private var timer: DispatchSourceTimer?
     private var observer: AXObserver?
+    private var positionY: (() -> CGFloat?)?   // Firefox: page position from an anchor element (the web area has no frame)
     private var window: AXUIElement?, web: AXUIElement?, area: AXUIElement?
     private var windowID: CGWindowID = 0
     private var vpRel = CGRect.zero
@@ -47,8 +48,9 @@ final class ScrollTracker {
 
     // MARK: Start / stop
 
-    func start(pid: pid_t, windowID: CGWindowID, window: AXUIElement, web: AXUIElement, bar: AXUIElement?) {
+    func start(pid: pid_t, windowID: CGWindowID, window: AXUIElement, web: AXUIElement, bar: AXUIElement?, position: (() -> CGFloat?)? = nil) {
         stop()
+        self.positionY = position
         self.window = window; self.web = web; self.windowID = windowID
         area = AXTextSource.attr(web, kAXParentAttribute).map { $0 as! AXUIElement }
         active = true; gen += 1; observerHits = 0; pollHits = 0; prevMain = nil
@@ -119,7 +121,7 @@ final class ScrollTracker {
     /// Window origin and page position, read twice around the page so that a window move in between does not look like a scroll.
     private func measure() -> Sample? {
         guard let window, let web else { return nil }
-        guard let w0 = ScrollTracker.position(window), let wp = ScrollTracker.position(web), let w1 = ScrollTracker.position(window) else { return nil }
+        guard let w0 = ScrollTracker.position(window), let wp = positionY.map({ f in f().map { CGPoint(x: 0, y: $0) } }) ?? ScrollTracker.position(web), let w1 = ScrollTracker.position(window) else { return nil }
         let origin = CGPoint(x: (w0.x + w1.x) / 2, y: (w0.y + w1.y) / 2)
         var size = lastSize
         if let l = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID) as? [[String: Any]], let f = l.compactMap(Reader.windowInfo).first?.frame { size = f.size }

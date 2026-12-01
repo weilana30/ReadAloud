@@ -289,6 +289,10 @@ extension Reader {
             AXWebContent.enableChromiumAccessibility(pid: t.pid)
             for _ in 0..<4 where page == nil { try? await Task.sleep(nanoseconds: 350_000_000); page = AXTextSource.webPage(pid: t.pid, windowTitle: t.title, windowFrame: t.frame) }
         }
+        if page == nil, AXFirefox.isFirefox(pid: t.pid) {
+            AXFirefox.enable(pid: t.pid)
+            for _ in 0..<10 where page == nil { try? await Task.sleep(nanoseconds: 300_000_000); page = AXTextSource.webPage(pid: t.pid, windowTitle: t.title, windowFrame: t.frame) }
+        }
         if page == nil, !bookIDs.contains(bid) { page = PreviewScroll.page(pid: t.pid, windowTitle: t.title, windowFrame: t.frame) }   // PDF in Preview: scrolling document
         guard let page else { return .notWeb }
         let paras = page.paras, vp = page.viewport

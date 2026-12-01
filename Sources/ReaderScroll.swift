@@ -88,7 +88,7 @@ extension Reader {
         tr.onChange = { [weak self] s, prev, _ in if let prev { self?.trackChanged(s, prev) } }
         tr.onSettled = { [weak self] s in self?.trackSettled(s) }
         trackLog("target window \(AXTextSource.attr(win, kAXTitleAttribute) as? String ?? "?") \(AXTextSource.frame(of: win).map { "\($0)" } ?? "?"), page \(AXTextSource.frame(of: web).map { "\($0)" } ?? "?")")
-        tr.start(pid: t.pid, windowID: t.windowID, window: win, web: web, bar: fs.bar)
+        tr.start(pid: t.pid, windowID: t.windowID, window: win, web: web, bar: fs.bar, position: AXFirefox.isFirefox(pid: t.pid) ? { AXFirefox.anchorY() } : nil)   // Gecko: the web area has no frame; its first text element carries the page position
         fs.timer?.invalidate()
         let timer = Timer(timeInterval: 1 / FollowState.hz, repeats: true) { [weak self] _ in self?.driveTick() }
         RunLoop.main.add(timer, forMode: .common)
@@ -258,6 +258,14 @@ extension Reader {
             let n = fs.commands
             fs.lock.unlock()
             if n == 1 { trackLog("follow: scrolling via the AX scroll bar (value \(String(format: "%.4f", v0)) → \(String(format: "%.4f", v)), range \(Int(range)) pt)") }
+        } else if AXFirefox.isFirefox(pid: pid) {   // no scroll bar, wheel events ignored in the background: arrow keys (48 pt each, animated by Firefox)
+            fs.lock.lock(); let prev = fs.ownRel; fs.lock.unlock()
+            let n = AXFirefox.keys(for: prev - want)
+            if n != 0 { AXFirefox.post(keys: n, pid: pid) }
+            fs.lock.lock()
+            if n != 0 { fs.ownRel = prev - CGFloat(n) * AXFirefox.pointsPerKey; fs.commands += 1; if fs.commands <= 3 { trackLog("follow: Firefox arrow keys \(n) (\(Int(prev - want)) pt wanted)") } }
+            fs.lastSetAt = CACurrentMediaTime()   // keeps the burst (and the fraction not yet worth a key press) alive
+            fs.lock.unlock()
         } else {
             fs.lock.lock(); let prev = fs.ownRel; fs.lock.unlock()
             let d = Int32(((prev - want)).rounded())

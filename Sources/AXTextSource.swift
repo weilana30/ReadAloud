@@ -150,13 +150,20 @@ enum AXTextSource {
         t.count < 140 && t.range(of: #"(^|\s)Page\s+\d+\s+of\s+\d+$"#, options: .regularExpression) != nil
     }
 
+    /// Set by `--read-app "App:title"`: a window that matches neither by title nor by frame is an error, not the focused window.
+    static var strictWindow = false
+    /// With `strictWindow`: the window's AX title must contain this (pinned when the read started), whatever the target's refreshed title says.
+    static var strictTitle: String?
+
     static func findWindow(app: AXUIElement, title: String?, frame f: CGRect?) -> AXUIElement? {
         let wins = (attr(app, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+        if strictWindow, let st = strictTitle { return wins.first { (attr($0, kAXTitleAttribute) as? String ?? "").contains(st) } }
         if let title, !title.isEmpty, let w = wins.first(where: { attr($0, kAXTitleAttribute) as? String == title }) { return w }
         if let f, let w = wins.first(where: { win in
             guard let r = frame(of: win) else { return false }
             return abs(r.minX - f.minX) < 3 && abs(r.minY - f.minY) < 3 && abs(r.width - f.width) < 3 && abs(r.height - f.height) < 3
         }) { return w }
+        if strictWindow { return nil }   // --read-app with a title: never fall back to another (the user's own) window
         if let w = attr(app, kAXFocusedWindowAttribute) { return (w as! AXUIElement) }
         return wins.first
     }
