@@ -153,6 +153,10 @@ extension Reader {
                     let near = mine[max(0, k - 4)...min(mine.count - 1, k + 4)].sorted { abs($0 - i) < abs($1 - i) }
                     if let b = near.first(where: { WordMapper.axRect(words[$0]).map { $0.insetBy(dx: -1, dy: -2).contains(p) } ?? false }), b != i { how += ", live box → \(b)"; i = b }
                 }
+                // Chromium reports offset 0 for a point anywhere in a static text: take the word of this text whose live box holds the point.
+                if [.chromium, .electron].contains(AXAccess.kind(pid: pid)),
+                   !(WordMapper.axRect(words[i]).map { $0.insetBy(dx: -1, dy: -2).contains(p) } ?? false),
+                   let b = mine.first(where: { WordMapper.axRect(words[$0]).map { $0.insetBy(dx: -1, dy: -2).contains(p) } ?? false }) { how += ", Chromium: live box → \(b)"; i = b }
                 appLog("click-jump: \(tag)AX range-for-position at \(Int(p.x)),\(Int(p.y)) → \(how) → word \(i) '\(words[i].norm)'")
                 return i
             }

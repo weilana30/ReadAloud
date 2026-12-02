@@ -31,6 +31,7 @@ final class ScrollTracker {
     private var observer: AXObserver?
     private var positionY: (() -> CGFloat?)?   // Firefox: page position from an anchor element (the web area has no frame)
     private var window: AXUIElement?, web: AXUIElement?, area: AXUIElement?
+    private var viewportEl: AXUIElement?   // chat: the transcript scroller, instead of the web area's scroll area
     private var windowID: CGWindowID = 0
     private var vpRel = CGRect.zero
     private var lastSize = CGSize.zero
@@ -48,8 +49,9 @@ final class ScrollTracker {
 
     // MARK: Start / stop
 
-    func start(pid: pid_t, windowID: CGWindowID, window: AXUIElement, web: AXUIElement, bar: AXUIElement?, position: (() -> CGFloat?)? = nil) {
+    func start(pid: pid_t, windowID: CGWindowID, window: AXUIElement, web: AXUIElement, bar: AXUIElement?, position: (() -> CGFloat?)? = nil, viewportEl: AXUIElement? = nil) {
         stop()
+        self.viewportEl = viewportEl
         self.positionY = position
         self.window = window; self.web = web; self.windowID = windowID
         area = AXTextSource.attr(web, kAXParentAttribute).map { $0 as! AXUIElement }
@@ -127,7 +129,7 @@ final class ScrollTracker {
         if let l = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID) as? [[String: Any]], let f = l.compactMap(Reader.windowInfo).first?.frame { size = f.size }
         if size != lastSize || vpRel == .zero {
             lastSize = size
-            if let a = area, let f = AXTextSource.frame(of: a) { vpRel = CGRect(x: f.minX - origin.x, y: f.minY - origin.y, width: f.width, height: f.height) }
+            if let a = viewportEl ?? area, let f = AXTextSource.frame(of: a) { vpRel = CGRect(x: f.minX - origin.x, y: f.minY - origin.y, width: f.width, height: f.height) }
         }
         return Sample(rel: wp.y - origin.y, origin: origin, size: size,
                       viewport: vpRel.offsetBy(dx: origin.x, dy: origin.y), at: CACurrentMediaTime())

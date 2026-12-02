@@ -279,19 +279,19 @@ extension Reader {
     enum WebFetch { case chunk(Chunk), failed, notWeb }
     /// Words fetched per chunk in follow-along mode (the next chunk is fetched when the reader gets within two paragraphs of the end).
     static let followChunkWords = 700
-    private static let chromium = ["com.google.Chrome", "org.chromium", "com.microsoft.edgemac", "com.brave.Browser", "company.thebrowser", "com.vivaldi", "com.operasoftware"]
 
     /// Page text for a browser window: content only (see AXWebContent). `after` continues behind the paragraph a previous chunk ended with.
     static func webChunk(_ t: ReadTarget, after: (norm: String, index: Int)?) async -> WebFetch {
         let bid = NSRunningApplication(processIdentifier: t.pid)?.bundleIdentifier ?? ""
         var page = AXTextSource.webPage(pid: t.pid, windowTitle: t.title, windowFrame: t.frame)
-        if page == nil, chromium.contains(where: { bid.hasPrefix($0) }) {
-            AXWebContent.enableChromiumAccessibility(pid: t.pid)
-            for _ in 0..<4 where page == nil { try? await Task.sleep(nanoseconds: 350_000_000); page = AXTextSource.webPage(pid: t.pid, windowTitle: t.title, windowFrame: t.frame) }
-        }
-        if page == nil, AXFirefox.isFirefox(pid: t.pid) {
-            AXFirefox.enable(pid: t.pid)
-            for _ in 0..<10 where page == nil { try? await Task.sleep(nanoseconds: 300_000_000); page = AXTextSource.webPage(pid: t.pid, windowTitle: t.title, windowFrame: t.frame) }
+        if page == nil, AXAccess.needsEnable(pid: t.pid) {   // Gecko, Chromium, Electron: the AX tree exists only when asked for (restored when reading stops)
+            let gecko = AXAccess.kind(pid: t.pid) == .gecko
+            AXAccess.enable(pid: t.pid)
+            for _ in 0..<10 where page == nil { try? await Task.sleep(nanoseconds: gecko ? 300_000_000 : 350_000_000); page = AXTextSource.webPage(pid: t.pid, windowTitle: t.title, windowFrame: t.frame) }
+            if page == nil, !gecko {   // second attempt: AXEnhancedUserInterface as well
+                AXAccess.enable(pid: t.pid, eui: true)
+                for _ in 0..<8 where page == nil { try? await Task.sleep(nanoseconds: 350_000_000); page = AXTextSource.webPage(pid: t.pid, windowTitle: t.title, windowFrame: t.frame) }
+            }
         }
         if page == nil, !bookIDs.contains(bid) { page = PreviewScroll.page(pid: t.pid, windowTitle: t.title, windowFrame: t.frame) }   // PDF in Preview: scrolling document
         guard let page else {
@@ -319,6 +319,6 @@ extension Reader {
         }
         let last = take.last.map { (norm: norm($0.text), index: start + take.count - 1) }
         return .chunk(Chunk(paras: take.map(\.text), frames: take.map { $0.frame }, source: "ax", words: AXTextSource.words(of: take), win: t.frame,
-                            follow: FollowInfo(web: page.web, viewport: vp, last: last)))
+                            follow: FollowInfo(web: page.web, viewport: vp, last: last, clip: page.clip)))
     }
 }

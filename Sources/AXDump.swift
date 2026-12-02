@@ -37,6 +37,11 @@ enum AXDump {
                     print("  boundsForRange(\(loc),\(len)) err=\(err.rawValue) rect=\(rect)")
                 }
             }
+            if ProcessInfo.processInfo.environment["RA_DUMP_ATTRS"] != nil, ["AXWebArea", "AXScrollArea"].contains(attr(e, "AXRole") as? String ?? "") || (attr(e, "AXSubrole") as? String) == "AXApplicationLog" {
+                var an: CFArray?; AXUIElementCopyAttributeNames(e, &an)
+                var ac: CFArray?; AXUIElementCopyActionNames(e, &ac)
+                print("ATTRS \((an as? [String]) ?? []) ACTIONS \((ac as? [String]) ?? []) vsb=\(attr(e, "AXVerticalScrollBar").map { "\($0)" } ?? "nil")")
+            }
             if val.count > 50 { val = String(val.prefix(50)) + "…" }
             let cl = (attr(e, "AXDOMClassList") as? [String])?.joined(separator: ".") ?? ""
             print(String(repeating: " ", count: d) + "\(attr(e, "AXRole") as? String ?? "")/\(attr(e, "AXSubrole") as? String ?? "") '\(attr(e, "AXRoleDescription") as? String ?? "")' t='\((attr(e, "AXTitle") as? String ?? "").prefix(30))' v='\(val)' id=\(attr(e, "AXDOMIdentifier") as? String ?? "") cl=\(cl) \(fr(e))")

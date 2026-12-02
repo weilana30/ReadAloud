@@ -16,6 +16,8 @@ enum AXWebContent {
         let web: AXUIElement        // AXWebArea: its y moves with the page, so it doubles as the scroll position
         let viewport: CGRect        // visible part of the page (the enclosing scroll area)
         var stoppedAtReferences = false
+        var clip: AXUIElement?      // chat: the transcript scroller (its frame is the visible rectangle)
+        var chat = false            // a conversation (see AXChat): the viewport is the transcript scroller
     }
 
     private static let citation = try! NSRegularExpression(pattern: "\\s*\\[\\s*(?:\\d+(?:\\s*[–—\\-,]\\s*\\d+)*)?\\s*\\]")
@@ -32,31 +34,41 @@ enum AXWebContent {
     static func page(window: AXUIElement) -> Page? {
         var visited = 0
         guard let web = findWebArea(window, depth: 0, visited: &visited), let wf = AXTextSource.frame(of: web) else { return nil }
-        let vp = viewport(web: web) ?? wf
+        var vp = viewport(web: web) ?? wf
         var st = State()
-        if let tree = AXWebScore.build(web: web) {
-            for r in AXWebScore.contentRoots(tree) { walk(r, block: 0, heading: false, link: false, inList: false, st: &st) }
+        let tree = AXWebScore.build(web: web)
+        let chat = AXChat.isChat(web: web) || (tree.map { AXChat.hasTranscript($0) } ?? false)
+        st.chat = chat
+        var pid: pid_t = 0; AXUIElementGetPid(web, &pid)
+        AXAccess.setChat(pid: pid, chat)
+        var clipEl: AXUIElement?
+        if let tree {
+            let roots = chat ? AXChat.roots(tree) : AXWebScore.contentRoots(tree)
+            if chat, let v = AXChat.viewport(roots: roots, web: web) { vp = v.rect; clipEl = v.el; appLog("chat: transcript viewport \(v.rect)") }
+            for r in roots { walk(r, block: 0, heading: false, link: false, inList: false, code: false, st: &st) }
         }
         var paras = assemble(st)
         paras = dropSideColumns(paras)
         // Page furniture in front of the title (journal citation line, date, breadcrumb): the article starts at its first heading.
-        if let h = paras.firstIndex(where: { $0.heading }), h > 0, h <= 4, paras[..<h].allSatisfy({ $0.0.text.count < 200 }) {
+        if !chat, let h = paras.firstIndex(where: { $0.heading }), h > 0, h <= 4, paras[..<h].allSatisfy({ $0.0.text.count < 200 }) {
             appLog("web-content: dropped \(h) paragraph(s) in front of the title '\(paras[h].0.text.prefix(40))'")
             paras = Array(paras[h...])
         }
         var stopped = false
-        if stopAtReferences, let i = paras.firstIndex(where: { isStopHeading($0) }) {
+        if !chat, stopAtReferences, let i = paras.firstIndex(where: { isStopHeading($0) }) {
             appLog("web: stopping at heading '\(paras[i].0.text)' (\(paras.count - i) paragraphs after it skipped)")
             paras = Array(paras[..<i]); stopped = true
         }
         appLog("web-content: \(paras.count) paragraphs: " + paras.prefix(40).map { "[" + $0.0.text.split(separator: " ").prefix(4).joined(separator: " ") + ($0.heading ? " (h)" : "") + "]" }.joined(separator: " "))
-        if AXFirefox.isFirefox(element: web) { AXFirefox.setCandidates(paras.map(\.0)) }
-        return Page(paras: paras.map(\.0), web: web, viewport: vp, stoppedAtReferences: stopped)
+        if AXFirefox.usesAnchor(element: web) { AXFirefox.setClip(clipEl); AXFirefox.setCandidates(paras.map(\.0)) }
+        var page = Page(paras: paras.map(\.0), web: web, viewport: vp, stoppedAtReferences: stopped)
+        page.chat = chat; page.clip = clipEl
+        return page
     }
 
     /// Scroll position probe: the page's top edge in screen coordinates (decreases as the page scrolls down).
     static func webY(_ web: AXUIElement) -> CGFloat? {
-        if AXFirefox.isFirefox(element: web) { return AXFirefox.anchorY() }   // Gecko: the web area frame does not move with the page
+        if AXFirefox.usesAnchor(element: web) { return AXFirefox.anchorY() }   // Gecko: the web area frame does not move with the page
         return AXTextSource.frame(of: web)?.minY   // Gecko: the web area has no frame; the page's first text element moves with the page instead
     }
 
@@ -71,12 +83,6 @@ enum AXWebContent {
         guard let p = AXTextSource.attr(web, kAXParentAttribute) else { return nil }
         let kids = (AXTextSource.attr(p as! AXUIElement, kAXChildrenAttribute) as? [AXUIElement]) ?? []
         return kids.first { AXTextSource.attr($0, kAXRoleAttribute) as? String == "AXScrollBar" && (AXTextSource.attr($0, kAXOrientationAttribute) as? String) == "AXVerticalOrientation" }
-    }
-
-    /// Chromium only builds its accessibility tree for page content when asked; harmless for other apps.
-    static func enableChromiumAccessibility(pid: pid_t) {
-        let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
     }
 
     // MARK: Tree search
@@ -99,8 +105,8 @@ enum AXWebContent {
 
     // MARK: Walk
 
-    private struct Leaf { let el: AXUIElement; let raw: String; let frame: CGRect; let block: Int; let heading: Bool; let link: Bool }
-    private struct State { var leaves: [Leaf] = []; var nextBlock = 1; var skipLevel: Int?; var skipShort = false; var logged = 0 }
+    private struct Leaf { let el: AXUIElement; let raw: String; let frame: CGRect; let block: Int; let heading: Bool; let link: Bool; var code = false }
+    private struct State { var leaves: [Leaf] = []; var nextBlock = 1; var skipLevel: Int?; var skipShort = false; var logged = 0; var chat = false }
 
     private static func dropLog(_ what: String, _ n: WNode, _ st: inout State) {
         guard st.logged < 40 else { return }
@@ -108,12 +114,21 @@ enum AXWebContent {
         appLog("web-content: dropped (\(what)) \(n.label())")
     }
 
-    private static func walk(_ n: WNode, block: Int, heading: Bool, link: Bool, inList: Bool, st: inout State) {
+    private static func walk(_ n: WNode, block: Int, heading: Bool, link: Bool, inList: Bool, code: Bool, st: inout State) {
         if n.isStatic {
-            if st.skipLevel == nil { st.leaves.append(Leaf(el: n.el, raw: n.text, frame: n.frame, block: block, heading: heading, link: link)) }
+            if st.skipLevel == nil { st.leaves.append(Leaf(el: n.el, raw: n.text, frame: n.frame, block: block, heading: heading, link: link, code: code)) }
             return
         }
-        var block = block, heading = heading, link = link, inList = inList
+        var block = block, heading = heading, link = link, inList = inList, code = code
+        if st.chat {   // a conversation: no junk-heading / link-list / promo filtering (a reply may well talk about newsletters or related work)
+            if n.isLink { link = true }
+            else if n.isHeading { block = newBlock(&st); heading = true }
+            else if n.role == "AXList" { block = newBlock(&st); inList = true }
+            else if AXWebScore.isBlock(n) { block = newBlock(&st) }
+            if n.sub == "AXCodeStyleGroup" || n.desc == "code" { code = true }
+            for k in n.kids where k.dead == nil { walk(k, block: block, heading: heading, link: link, inList: inList, code: code, st: &st) }
+            return
+        }
         if n.isLink { link = true }
         else if n.isHeading {
             let t = n.allTextLive.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -139,7 +154,7 @@ enum AXWebContent {
         }
         for k in n.kids {
             if k.dead != nil { if st.skipLevel == nil { dropLog(k.dead!, k, &st) }; continue }
-            walk(k, block: block, heading: heading, link: link, inList: inList, st: &st)
+            walk(k, block: block, heading: heading, link: link, inList: inList, code: code, st: &st)
         }
     }
 
@@ -168,7 +183,7 @@ enum AXWebContent {
                 if tiny { adopt = p.block; if resume == nil || !merged { resume = (po.block, p.block) } }
                 else if merged, let r = resume, l.block == r.orig { adopt = r.out }
             }
-            if let b = adopt { out.append(Leaf(el: l.el, raw: l.raw, frame: l.frame, block: b, heading: l.heading, link: l.link)); merged = true }
+            if let b = adopt { out.append(Leaf(el: l.el, raw: l.raw, frame: l.frame, block: b, heading: l.heading, link: l.link, code: l.code)); merged = true }
             else { out.append(l); merged = false; resume = nil }
         }
         return out
@@ -176,6 +191,7 @@ enum AXWebContent {
 
     /// Consecutive leaves of one block become one paragraph; citation markers are cut from the text but remembered as skip ranges.
     private static func assemble(_ st: State) -> [(AXChunk, heading: Bool)] {
+        let chat = st.chat
         let leaves = mergeInline(st.leaves)
         var out: [(AXChunk, heading: Bool)] = []
         var i = 0
@@ -186,7 +202,7 @@ enum AXWebContent {
             var text = "", parts: [AXPart] = [], frame = CGRect.null, linkChars = 0, links = 0, prevLink = false
             for (gi, l) in group.enumerated() {
                 let ns = l.raw as NSString
-                var cites = citation.matches(in: l.raw, range: NSRange(location: 0, length: ns.length)).map(\.range)
+                var cites = l.code ? [] : citation.matches(in: l.raw, range: NSRange(location: 0, length: ns.length)).map(\.range)
                 if gi == 0, l.heading, group.count > 1, let m = headingNumberOnly.firstMatch(in: l.raw, range: NSRange(location: 0, length: ns.length)) { cites.insert(m.range, at: 0) }
                 else if gi == 0, l.heading, let m = headingNumber.firstMatch(in: l.raw, range: NSRange(location: 0, length: ns.length)) { cites.insert(m.range, at: 0) }
                 if l.link, digitsOnly.firstMatch(in: l.raw, range: NSRange(location: 0, length: ns.length)) != nil {   // "12" / "3,4" footnote links
@@ -206,6 +222,7 @@ enum AXWebContent {
             }
             let t = text.replacingOccurrences(of: "\u{00A0}", with: " ").split(whereSeparator: { $0 == " " || $0 == "\n" || $0 == "\t" }).joined(separator: " ")
             guard t.contains(where: { $0.isLetter || $0.isNumber }), !frame.isNull else { continue }
+            if chat, AXChat.isNoise(t) { if st.logged < 40 { appLog("chat: dropped interface text \"\(t.prefix(50))\"") }; continue }
             let words = t.split(separator: " ").count
             let heading = group[0].heading
             if heading, headingNumberOnly.firstMatch(in: t, range: NSRange(location: 0, length: (t as NSString).length)) != nil { continue }   // "1" of "1 Introduction" (own block in Gecko)
@@ -249,7 +266,8 @@ enum AXWebContent {
 
     /// Start paragraph for a fresh read: the first one whose top is inside the visible page.
     static func firstVisible(_ paras: [AXChunk], viewport v: CGRect) -> Int {
-        if let i = paras.firstIndex(where: { $0.frame.minY >= v.minY - 1 && $0.frame.minY < v.maxY }) { return i }
-        return paras.firstIndex(where: { $0.frame.maxY > v.minY + 4 }) ?? max(0, paras.count - 1)
+        // Text scrolled out of a Chromium scroller comes back with a zero-height frame at the scroller's edge: not visible.
+        if let i = paras.firstIndex(where: { $0.frame.height >= 1 && $0.frame.minY >= v.minY - 1 && $0.frame.minY < v.maxY }) { return i }
+        return paras.firstIndex(where: { $0.frame.height >= 1 && $0.frame.maxY > v.minY + 4 }) ?? max(0, paras.count - 1)
     }
 }

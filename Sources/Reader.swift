@@ -30,7 +30,7 @@ struct Chunk { var paras: [String]; var frames: [CGRect?]; var source: String; v
 }
 /// A chunk read from a scrolling web page ("follow along" mode): the page's AXWebArea (its y is the scroll position), the visible rectangle,
 /// and where this chunk ended in the page's paragraph list (the next fetch continues after it).
-struct FollowInfo { let web: AXUIElement; let viewport: CGRect; var last: (norm: String, index: Int)? }
+struct FollowInfo { let web: AXUIElement; let viewport: CGRect; var last: (norm: String, index: Int)?; var clip: AXUIElement? = nil }
 struct Fingerprint { var pixels: [UInt8]?; var text: String? }
 
 /// The reading engine: picks a text source per window, keeps the Speaker queue fed across pages, and follows the user.
@@ -233,7 +233,7 @@ final class Reader: ObservableObject {
         moving = false; turnSettled = false; suppressUntil = Date().addingTimeInterval(0.3)
         lastSource = c.source; lastFP = fp
         followMode = c.follow != nil; followLast = c.follow?.last; Reader.followWeb = c.follow?.web
-        fs.reset(); fs.web = c.follow?.web; fs.viewport = c.follow?.viewport ?? .zero
+        fs.reset(); fs.web = c.follow?.web; fs.clipEl = c.follow?.clip; fs.viewport = c.follow?.viewport ?? .zero
         if followMode { startFollowTracking(t) }
         var items = ingest(c, first: true).items
         var lead: [String] = []

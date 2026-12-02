@@ -8,6 +8,10 @@ import ApplicationServices
 /// it (48 pt per press, animated by Firefox), without activating it or touching the mouse.
 enum AXFirefox {
     private static var known: [pid_t: Bool] = [:]
+    /// Pages whose position is read from an anchor element instead of the web area's frame: Gecko, and conversations in Chromium / Electron
+    /// (the transcript is an inner scroller; the web area never moves).
+    static func usesAnchor(pid: pid_t) -> Bool { isFirefox(pid: pid) || AXAccess.isChat(pid: pid) }
+    static func usesAnchor(element: AXUIElement) -> Bool { var p: pid_t = 0; AXUIElementGetPid(element, &p); return usesAnchor(pid: p) }
     static func isFirefox(element: AXUIElement) -> Bool { var p: pid_t = 0; AXUIElementGetPid(element, &p); return isFirefox(pid: p) }
     static func isFirefox(pid: pid_t) -> Bool {
         lock.lock(); defer { lock.unlock() }
@@ -19,33 +23,10 @@ enum AXFirefox {
         return (a.bundleIdentifier ?? "").hasPrefix("org.mozilla.firefox") || a.localizedName == "Firefox" || a.executableURL?.lastPathComponent == "firefox"
     }
 
-    // MARK: Accessibility switch (restored when reading stops)
+    // MARK: Accessibility switch (shared helper: AXAccess)
 
-    private static var previous: [pid_t: Bool] = [:]
-
-    /// Turns the AX tree on. The first set call may report "cannot complete" while Gecko starts its accessibility service; the tree appears anyway.
-    static func enable(pid: pid_t) {
-        let app = AXUIElementCreateApplication(pid)
-        if previous[pid] == nil {
-            var v: CFTypeRef?
-            _ = AXUIElementCopyAttributeValue(app, "AXEnhancedUserInterface" as CFString, &v)
-            previous[pid] = (v as? Bool) ?? false
-        }
-        let e = AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
-        let m = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-        appLog("firefox: accessibility enabled (EUI \(e.rawValue), manual \(m.rawValue))")
-    }
-
-    /// Puts AXEnhancedUserInterface back to what it was before we turned it on.
-    static func restore() {
-        for (pid, was) in previous {
-            let app = AXUIElementCreateApplication(pid)
-            AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, was ? kCFBooleanTrue : kCFBooleanFalse)
-            AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, was ? kCFBooleanTrue : kCFBooleanFalse)
-            appLog("firefox: accessibility restored to \(was)")
-        }
-        previous = [:]
-    }
+    static func enable(pid: pid_t) { AXAccess.enable(pid: pid, eui: true) }
+    static func restore() { AXAccess.restore() }
 
     // MARK: Page position
 
@@ -57,6 +38,10 @@ enum AXFirefox {
     private static var el: AXUIElement?
     private static var offset: CGFloat = 0
     private static var lastVirtual: CGFloat?
+    /// Chromium clips the frames of text scrolled partly out of the transcript (to the scroller's rectangle) and gives text fully outside a
+    /// zero height. `clip` is the scroller's element; the anchor must lie fully inside it, and a clipped anchor is read from its free edge.
+    private static var clip: AXUIElement?
+    private static var anchorH: CGFloat = 0
     private static var logged = Set<String>()
     static func logOnce(_ m: String) { if logged.insert(m).inserted { appLog("firefox: \(m)") } }
 
@@ -67,18 +52,39 @@ enum AXFirefox {
         if el == nil { lastVirtual = nil; offset = 0 }
     }
 
-    static func reset() { lock.lock(); cands = []; el = nil; offset = 0; lastVirtual = nil; lock.unlock() }
+    /// First paragraph anchor in document order that lies fully below (or, `below` false, above) the transcript's visible rectangle.
+    static func offscreenCandidate(below: Bool) -> AXUIElement? {
+        lock.lock(); defer { lock.unlock() }
+        guard let cr = clip.flatMap({ AXTextSource.frame(of: $0) }) else { return nil }
+        for c in below ? cands : cands.reversed() {
+            guard let f = AXTextSource.frame(of: c), f.height < 1 else { continue }
+            if below ? f.minY >= cr.maxY - 2 : f.minY <= cr.minY + 2 { return c }
+        }
+        return nil
+    }
+
+    static func setClip(_ e: AXUIElement?) { lock.lock(); clip = e; lock.unlock() }
+
+    static func reset() { lock.lock(); cands = []; el = nil; offset = 0; lastVirtual = nil; clip = nil; anchorH = 0; lock.unlock() }
 
     /// Position of the page top in screen coordinates (decreases as the page scrolls down), nil when no anchor can be read.
     static func anchorY() -> CGFloat? {
         lock.lock(); defer { lock.unlock() }
-        if let e = el, let f = AXTextSource.frame(of: e), f.height > 0 { lastVirtual = f.minY + offset; return lastVirtual }
+        let cr = clip.flatMap { AXTextSource.frame(of: $0) }
+        if let e = el, let f = AXTextSource.frame(of: e), f.height > 0 {
+            if let cr, anchorH > 0, f.height < anchorH - 1.5 {   // clipped by the scroller: the edge that touches the clip is not the element's own
+                let atTop = abs(f.minY - cr.minY) < 1.5, atBottom = abs(f.maxY - cr.maxY) < 1.5
+                if atTop, !atBottom { lastVirtual = f.maxY - anchorH + offset; return lastVirtual }
+            }
+            lastVirtual = f.minY + offset; return lastVirtual
+        }
         if el != nil { appLog("firefox: anchor element unreadable") }
         // Re-anchor on a readable element near the screen (continuity: the new element reports what the old one last did).
         for c in cands.sorted(by: { (AXTextSource.frame(of: $0)?.minY ?? 1e9) < (AXTextSource.frame(of: $1)?.minY ?? 1e9) }) {
             guard let f = AXTextSource.frame(of: c), f.height > 0, f.minY > -1500, f.minY < 3000 else { continue }
+            if let cr, !(f.minY > cr.minY + 2 && f.maxY < cr.maxY - 2) { continue }   // only whole (unclipped) elements make a reliable anchor
             if let lv = lastVirtual { offset = lv - f.minY } else { offset = 0 }
-            el = c; lastVirtual = f.minY + offset
+            el = c; anchorH = f.height; lastVirtual = f.minY + offset
             appLog("firefox: anchor switched: new element y \(Int(f.minY)), offset \(Int(offset)), virtual \(Int(lastVirtual ?? 0)), candidates \(cands.count)")
             return lastVirtual
         }
