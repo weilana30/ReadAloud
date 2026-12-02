@@ -294,7 +294,12 @@ extension Reader {
             for _ in 0..<10 where page == nil { try? await Task.sleep(nanoseconds: 300_000_000); page = AXTextSource.webPage(pid: t.pid, windowTitle: t.title, windowFrame: t.frame) }
         }
         if page == nil, !bookIDs.contains(bid) { page = PreviewScroll.page(pid: t.pid, windowTitle: t.title, windowFrame: t.frame) }   // PDF in Preview: scrolling document
-        guard let page else { return .notWeb }
+        guard let page else {
+            let app = AXUIElementCreateApplication(t.pid)
+            let wins = (AXTextSource.attr(app, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+            appLog("web: no web area for \(t.appName) '\(t.title ?? "")' (AX windows: \(wins.map { AXTextSource.attr($0, kAXTitleAttribute) as? String ?? "?" }), trusted \(AXTextSource.isTrusted(prompt: false)))")
+            return .notWeb
+        }
         let paras = page.paras, vp = page.viewport
         let total = paras.reduce(0) { $0 + $1.text.split(whereSeparator: \.isWhitespace).count }
         guard total >= 5 else { fetchIssue = "No readable text on this page"; return .failed }
