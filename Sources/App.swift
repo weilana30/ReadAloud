@@ -103,6 +103,18 @@ final class ReadAloudAppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+        if let i = args.firstIndex(of: "--debug-clickword"), i + 1 < args.count {   // "frac@delay,...": click a visible word at its live position
+            for step in args[i + 1].split(separator: ",") {
+                let a = step.split(separator: "@"); guard a.count == 2, let f = Double(a[0]), let at = Double(a[1]) else { continue }
+                DispatchQueue.main.asyncAfter(deadline: .now() + at) { Reader.debugClickWord(frac: f) }
+            }
+        }
+        if let i = args.firstIndex(of: "--debug-wheel"), i + 1 < args.count {   // "px@delay,...": scroll the target window
+            for step in args[i + 1].split(separator: ",") {
+                let a = step.split(separator: "@"); guard a.count == 2, let d = Int32(a[0]), let at = Double(a[1]) else { continue }
+                DispatchQueue.main.asyncAfter(deadline: .now() + at) { Reader.debugWheel(d) }
+            }
+        }
         if let i = args.firstIndex(of: "--debug-clickmode"), i + 1 < args.count {
             for step in args[i + 1].split(separator: ",") {
                 let a = step.split(separator: "@"); guard a.count == 2, let at = Double(a[1]) else { continue }

@@ -133,7 +133,9 @@ final class Reader: ObservableObject {
             }
             let c = MagicCleaner.shared.apply(c0, target: t)   // optional AI cleanup (only after an explicit click on the sparkles button)
             let fp = await Reader.fingerprint(t, source: c.source)
-            let wi = Reader.hitWord(p, words: c.words, pid: t.pid) ?? Reader.firstWordBelow(p, words: c.words)
+            let hitW = Reader.hitWord(p, words: c.words, pid: t.pid, anchor: c.anchor, tag: "pick-start: ")
+            if hitW == nil { appLog("pick-start: no word under \(Int(p.x)),\(Int(p.y)) (window \(t.frame)); using the first word below it") }
+            let wi = hitW ?? Reader.firstWordBelow(p, words: c.words)
             DispatchQueue.main.async {
                 guard g == self.gen else { return }
                 self.target = t
