@@ -115,6 +115,12 @@ final class ReadAloudAppDelegate: NSObject, NSApplicationDelegate {
                 DispatchQueue.main.asyncAfter(deadline: .now() + at) { Reader.debugWheel(d) }
             }
         }
+        if let i = args.firstIndex(of: "--debug-chat-scroll"), i + 1 < args.count {   // "mode@delay,...": see Reader.debugChatScroll
+            for step in args[i + 1].split(separator: ",") {
+                let a = step.split(separator: "@"); guard a.count == 2, let at = Double(a[1]) else { continue }
+                DispatchQueue.main.asyncAfter(deadline: .now() + at) { Reader.debugChatScroll(String(a[0])) }
+            }
+        }
         if let i = args.firstIndex(of: "--debug-clickmode"), i + 1 < args.count {
             for step in args[i + 1].split(separator: ",") {
                 let a = step.split(separator: "@"); guard a.count == 2, let at = Double(a[1]) else { continue }

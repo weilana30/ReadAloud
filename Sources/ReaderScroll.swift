@@ -17,6 +17,8 @@ final class FollowState {
 
     var web: AXUIElement?
     var viewport = CGRect.zero
+    var chatKeys = 0, chatRel0: CGFloat = 0, chatKeysFailed = false, chatNudgeAt: CFTimeInterval = 0   // chat transcripts: arrow-key bookkeeping
+    var clipEl: AXUIElement?     // chat: the transcript scroller (visible rectangle)
     var bar: AXUIElement?        // the page's vertical scroll bar (AX), when it has one
     var axWorks = true           // setting the scroll bar's value works; falls back to scroll-wheel events once it does not
     var timer: Timer?
@@ -53,7 +55,7 @@ final class FollowState {
     func reset() {
         stop(); timer?.invalidate(); timer = nil; probe?.invalidate(); probe = nil; ScrollTracker.shared.stop()
         ScrollTracker.shared.onChange = nil; ScrollTracker.shared.onSettled = nil
-        web = nil; bar = nil; viewport = .zero; userAt = -100; axWorks = true
+        web = nil; bar = nil; clipEl = nil; chatKeys = 0; chatKeysFailed = false; viewport = .zero; userAt = -100; axWorks = true
     }
 }
 
@@ -88,7 +90,7 @@ extension Reader {
         tr.onChange = { [weak self] s, prev, _ in if let prev { self?.trackChanged(s, prev) } }
         tr.onSettled = { [weak self] s in self?.trackSettled(s) }
         trackLog("target window \(AXTextSource.attr(win, kAXTitleAttribute) as? String ?? "?") \(AXTextSource.frame(of: win).map { "\($0)" } ?? "?"), page \(AXTextSource.frame(of: web).map { "\($0)" } ?? "?")")
-        tr.start(pid: t.pid, windowID: t.windowID, window: win, web: web, bar: fs.bar, position: AXFirefox.isFirefox(pid: t.pid) ? { AXFirefox.anchorY() } : nil)   // Gecko: the web area has no frame; its first text element carries the page position
+        tr.start(pid: t.pid, windowID: t.windowID, window: win, web: web, bar: fs.bar, position: AXFirefox.usesAnchor(pid: t.pid) ? { AXFirefox.anchorY() } : nil, viewportEl: fs.clipEl)   // Gecko: the web area has no frame; its first text element carries the page position
         fs.timer?.invalidate()
         let timer = Timer(timeInterval: 1 / FollowState.hz, repeats: true) { [weak self] _ in self?.driveTick() }
         RunLoop.main.add(timer, forMode: .common)
@@ -266,10 +268,37 @@ extension Reader {
             if n != 0 { fs.ownRel = prev - CGFloat(n) * AXFirefox.pointsPerKey; fs.commands += 1; if fs.commands <= 3 { trackLog("follow: Firefox arrow keys \(n) (\(Int(prev - want)) pt wanted)") } }
             fs.lastSetAt = CACurrentMediaTime()   // keeps the burst (and the fraction not yet worth a key press) alive
             fs.lock.unlock()
+        } else if AXAccess.isChat(pid: pid) {   // Chromium / Electron transcript: no scroll bar; arrow keys posted to the process (40 pt each), AXScrollToVisible if they do nothing
+            fs.lock.lock(); let prev = fs.ownRel; fs.lock.unlock()
+            let n = Int(((prev - want) / AXChat.pointsPerKey).rounded(.towardZero))
+            if n != 0 {
+                if fs.chatKeys == 0 { fs.chatRel0 = s.rel }
+                if !fs.chatKeysFailed, fs.chatKeys >= 12, abs(s.rel - fs.chatRel0) < 0.25 * Double(fs.chatKeys) * AXChat.pointsPerKey {
+                    fs.chatKeysFailed = true
+                    trackLog("follow: arrow keys do not scroll this transcript (\(Int(s.rel - fs.chatRel0)) pt after \(fs.chatKeys) presses; focus in the composer?): using AXScrollToVisible")
+                }
+                if fs.chatKeysFailed {
+                    let now = CACurrentMediaTime()
+                    if now - fs.chatNudgeAt > 0.35, let el = AXFirefox.offscreenCandidate(below: n > 0) {
+                        fs.chatNudgeAt = now
+                        let r = AXUIElementPerformAction(el, "AXScrollToVisible" as CFString)
+                        fs.lock.lock(); fs.ownRel = s.rel - (n > 0 ? 1 : -1) * 0; fs.commands += 1; fs.lock.unlock()
+                        if fs.commands <= 3 { trackLog("follow: AXScrollToVisible (\(r.rawValue))") }
+                    }
+                } else {
+                    AXFirefox.post(keys: n, pid: pid)
+                    fs.chatKeys += abs(n)
+                    fs.lock.lock(); fs.ownRel = prev - CGFloat(n) * AXChat.pointsPerKey; fs.commands += 1; fs.lock.unlock()
+                    if fs.commands <= 3 { trackLog("follow: chat arrow keys \(n) (\(Int(prev - want)) pt wanted)") }
+                }
+            }
+            fs.lock.lock(); fs.lastSetAt = CACurrentMediaTime(); fs.lock.unlock()
         } else {
             fs.lock.lock(); let prev = fs.ownRel; fs.lock.unlock()
             let d = Int32(((prev - want)).rounded())
             if d != 0 {
+                fs.lock.lock(); fs.commands += 1; let n = fs.commands; fs.lock.unlock()
+                if n <= 3 { trackLog("follow: scroll-wheel event \(d * FollowState.wheelSign) px at \(Int(s.viewport.midX)),\(Int(s.viewport.midY)) to pid \(pid)") }
                 Reader.postScroll(d * FollowState.wheelSign, at: CGPoint(x: s.viewport.midX, y: s.viewport.midY), pid: pid, windowID: windowID)
                 fs.lock.lock(); fs.ownRel = prev - CGFloat(d); fs.lastSetAt = CACurrentMediaTime(); fs.lock.unlock()
             }
