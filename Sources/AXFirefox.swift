@@ -73,12 +73,13 @@ enum AXFirefox {
     static func anchorY() -> CGFloat? {
         lock.lock(); defer { lock.unlock() }
         if let e = el, let f = AXTextSource.frame(of: e), f.height > 0 { lastVirtual = f.minY + offset; return lastVirtual }
+        if el != nil { appLog("firefox: anchor element unreadable") }
         // Re-anchor on a readable element near the screen (continuity: the new element reports what the old one last did).
         for c in cands.sorted(by: { (AXTextSource.frame(of: $0)?.minY ?? 1e9) < (AXTextSource.frame(of: $1)?.minY ?? 1e9) }) {
             guard let f = AXTextSource.frame(of: c), f.height > 0, f.minY > -1500, f.minY < 3000 else { continue }
             if let lv = lastVirtual { offset = lv - f.minY } else { offset = 0 }
             el = c; lastVirtual = f.minY + offset
-            logOnce("page-position anchor chosen (offset \(Int(offset)))")
+            appLog("firefox: anchor switched: new element y \(Int(f.minY)), offset \(Int(offset)), virtual \(Int(lastVirtual ?? 0)), candidates \(cands.count)")
             return lastVirtual
         }
         return nil

@@ -147,14 +147,42 @@ enum AXWebContent {
 
     // MARK: Paragraphs
 
+    /// Inline math (arXiv / MathML) comes out of Gecko as one tiny block per symbol ("r", "m", "u", "p" ...): spoken as one-letter sentences that no
+    /// highlight can place. A leaf of at most 4 characters that sits on the same line, right next to the previous leaf, joins the previous leaf's
+    /// paragraph; the text that resumes after it (the original block again) joins too.
+    private static func mergeInline(_ ls: [Leaf]) -> [Leaf] {
+        var out: [Leaf] = []
+        var resume: (orig: Int, out: Int)?
+        var merged = false
+        for l in ls {
+            guard let p = out.last else { out.append(l); continue }
+            let po = ls[out.count - 1]   // the previous leaf as it was (original block id)
+            let near = { (a: CGRect, b: CGRect) -> Bool in
+                let ov = min(a.maxY, b.maxY) - max(a.minY, b.minY)
+                let gap = b.minX - a.maxX
+                return ov >= 0.3 * min(a.height, b.height) && gap > -8 && gap < 40
+            }
+            let tiny = l.raw.trimmingCharacters(in: .whitespacesAndNewlines).count <= 4 && !l.link && !l.heading
+            var adopt: Int?
+            if l.block != po.block, l.heading == p.heading, near(p.frame, l.frame) {
+                if tiny { adopt = p.block; if resume == nil || !merged { resume = (po.block, p.block) } }
+                else if merged, let r = resume, l.block == r.orig { adopt = r.out }
+            }
+            if let b = adopt { out.append(Leaf(el: l.el, raw: l.raw, frame: l.frame, block: b, heading: l.heading, link: l.link)); merged = true }
+            else { out.append(l); merged = false; resume = nil }
+        }
+        return out
+    }
+
     /// Consecutive leaves of one block become one paragraph; citation markers are cut from the text but remembered as skip ranges.
     private static func assemble(_ st: State) -> [(AXChunk, heading: Bool)] {
+        let leaves = mergeInline(st.leaves)
         var out: [(AXChunk, heading: Bool)] = []
         var i = 0
-        while i < st.leaves.count {
+        while i < leaves.count {
             var j = i
-            while j + 1 < st.leaves.count, st.leaves[j + 1].block == st.leaves[i].block { j += 1 }
-            let group = Array(st.leaves[i...j]); i = j + 1
+            while j + 1 < leaves.count, leaves[j + 1].block == leaves[i].block { j += 1 }
+            let group = Array(leaves[i...j]); i = j + 1
             var text = "", parts: [AXPart] = [], frame = CGRect.null, linkChars = 0, links = 0, prevLink = false
             for (gi, l) in group.enumerated() {
                 let ns = l.raw as NSString

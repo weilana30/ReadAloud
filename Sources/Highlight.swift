@@ -6,6 +6,8 @@ import Combine
 final class Highlight: ObservableObject {
     static let shared = Highlight()
     static let key = "highlightSentence"
+    /// Test hook (env RA_HL_IGNORE_OCCLUSION): other windows in front never clip the highlight (measure the logic on a shared screen).
+    static let ignoreOcclusion = ProcessInfo.processInfo.environment["RA_HL_IGNORE_OCCLUSION"] != nil
 
     @Published var enabled: Bool = (UserDefaults.standard.object(forKey: Highlight.key) as? Bool) ?? true {
         didSet { UserDefaults.standard.set(enabled, forKey: Self.key); refresh() }
@@ -32,6 +34,29 @@ final class Highlight: ObservableObject {
     private var timer: Timer?
     private var lastLogged = ""
     private var hideGen = 0
+    // hl-vis: instrumentation (hide / show decisions and per-word coverage)
+    private var visState = "", visSince = Date()
+    private var covTotal = 0, covShown = 0, covCur: (id: Int, shown: Bool)?, covReasons: [String: Int] = [:], covLastReason = "none", covOcc = 0
+    /// Logs a change of the overlay's visibility state with its reason (not every refresh).
+    private func vis(_ state: String, _ reason: String) {
+        let k = state + ":" + reason
+        if k != visState {
+            appLog("[\(getpid())] hl-vis: \(state) (\(reason)) after \(String(format: "%.2f", Date().timeIntervalSince(visSince))) s in previous state")
+            visState = k; visSince = Date()
+        }
+        if state == "hidden" { covLastReason = reason.replacingOccurrences(of: "nothing to draw: ", with: "") }
+    }
+    /// A word span is over: counts it as covered when the pill was drawn at any time during it.
+    private func finishWord() {
+        guard let c = covCur else { return }
+        covCur = nil; covTotal += 1
+        if c.shown { covShown += 1 } else if covLastReason.hasPrefix("covered") { covOcc += 1 } else { covReasons[covLastReason, default: 0] += 1 }
+        if covTotal % 50 == 0 { logCoverage() }
+    }
+    func logCoverage() {
+        guard covTotal > 0 else { return }
+        appLog("[\(getpid())] hl-vis: coverage \(covShown)/\(covTotal) words = \(covShown * 100 / covTotal)% visible, \(covOcc) hidden by other windows (genuine occlusion) -> \(covShown * 100 / max(1, covTotal - covOcc))% of unoccluded words; misses by reason \(covReasons.sorted { $0.value > $1.value }.map { "\($0.key)=\($0.value)" }.joined(separator: ", "))")
+    }
 
     /// Follows the speaker: visible only while speaking and not paused; moves with each spoken word.
     func attach(speaker: Speaker) {
@@ -47,7 +72,10 @@ final class Highlight: ObservableObject {
     /// stale estimate) must not move the pill inside the current one.
     func word(sentence id: Int, range r: NSRange) {
         guard let c = ctx, c.id == id else { return }
-        wordLoc = r.location; refresh()
+        finishWord()
+        wordLoc = r.location
+        covCur = (id, false)
+        refresh()
     }
 
     /// A sentence started: maps its words to screen rects in the background, then shows them.
@@ -76,7 +104,7 @@ final class Highlight: ObservableObject {
     }
 
     /// Hides the overlay until the next sentence starts (stopped, page turning, content moved).
-    func clear() { ctx = nil; wordLoc = nil; shiftDy = 0; anchor = nil; view?.setScrollShift(0); refresh() }
+    func clear() { appLog("[\(getpid())] hl-vis: clear() (ctx \(ctx.map { "#\($0.id)" } ?? "none"))"); finishWord(); ctx = nil; wordLoc = nil; shiftDy = 0; anchor = nil; view?.setScrollShift(0); refresh() }
 
     // MARK: Following a scrolling page
 
@@ -176,14 +204,19 @@ final class Highlight: ObservableObject {
     private func refresh() {
         // Between sentences the next word map is built asynchronously: keep what is on screen instead of flickering.
         if enabled, active, let c = ctx, c.map == nil, view?.isShowing == true, windowOrder(c) != nil { return }
-        guard enabled, active, let c = ctx, let order = windowOrder(c) else { hide(); return }
+        guard enabled else { vis("hidden", "disabled"); hide(); return }
+        guard active else { vis("hidden", "not speaking / paused"); hide(); return }
+        guard let c = ctx else { vis("hidden", "no sentence context (cleared)"); hide(); return }
+        guard let order = windowOrder(c) else { vis("hidden", "window check failed: \(whyNoOrder)"); hide(); return }
         let win = anchor != nil ? shownWin : c.win
         let sh = shift
         // Boxes are in page coordinates as read; other windows are in coordinates as they are now: compare in the latter, keep the former.
         func visible(_ r: CGRect) -> [CGRect] {
             clip(r.offsetBy(dx: sh.x, dy: sh.y), order: order).map { $0.offsetBy(dx: -sh.x, dy: -sh.y) }
         }
-        var sentence = (c.map?.lines ?? c.frame.map { [$0] } ?? []).filter { $0.width > 4 && $0.height > 4 && win.intersects($0) }.flatMap(visible)
+        // A sentence without a single placed word (no usable boxes) still gets its coarse source frame as tint instead of nothing. Rects are tested against the window as they are NOW (shifted): text scrolling into view was dropped when its unshifted box lay outside the window.
+        let tintSrc = (c.map?.lines.isEmpty == false) ? c.map!.lines : (c.frame.map { [$0] } ?? [])
+        var sentence = tintSrc.filter { $0.width > 4 && $0.height > 4 && win.intersects($0.offsetBy(dx: sh.x, dy: sh.y)) }.flatMap(visible)
         var word: [CGRect] = []
         if let m = c.map, let loc = wordLoc, let i = m.index(of: loc) {
             word = m.words[i].rects.flatMap(visible)
@@ -200,7 +233,21 @@ final class Highlight: ObservableObject {
             }
         }
         if c.map == nil { sentence = [] }   // don't flash a coarse box while the word map is still being computed
-        guard !sentence.isEmpty || !word.isEmpty else { hide(); return }
+        var why = "map pending"
+        if let m = c.map {
+            if let loc = wordLoc, let i = m.index(of: loc) { why = m.words[i].rects.isEmpty ? "word has no box (and none earlier)" : "covered by a window above" }
+            else { why = wordLoc == nil ? "no word started yet" : "word not in map" }
+        }
+        guard !sentence.isEmpty || !word.isEmpty else {
+            vis("hidden", "nothing to draw: \(why)")
+            hide(); return
+        }
+        vis("shown", word.isEmpty ? "sentence tint only: \(why)" : "word pill")
+        if word.isEmpty { covLastReason = why }
+        if !word.isEmpty, covCur != nil {
+            let inClip = c.clip.map { cl in word.contains { $0.offsetBy(dx: sh.x, dy: sh.y).intersects(cl) } } ?? true
+            if inClip { covCur?.shown = true } else { covLastReason = "pill outside viewport clip (shift \(Int(sh.y)))" }
+        }
         let p = panel ?? makePanel()
         let f = panelFrame(win)
         if p.frame != f { p.setFrame(f, display: false) }
@@ -225,6 +272,7 @@ final class Highlight: ObservableObject {
     func debugSetWord(_ loc: Int?) { wordLoc = loc; refresh() }
 
     /// Front-to-back normal windows above (and including) the target; nil if the target is not on screen or has moved.
+    private var whyNoOrder = ""
     private func windowOrder(_ c: Ctx) -> [CGRect]? {
         let opts: CGWindowListOption = ProcessInfo.processInfo.environment["RA_HL_ANYSPACE"] != nil ? [.optionAll, .excludeDesktopElements] : [.optionOnScreenOnly, .excludeDesktopElements]   // env: test windows on another Space
         let list = (CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]]) ?? []
@@ -234,13 +282,18 @@ final class Highlight: ObservableObject {
             guard let info = Reader.windowInfo(d) else { continue }
             if info.id == c.windowID {
                 if anchor != nil {   // tracked: the overlay follows the window's position; only a different size (resize in progress) hides it until re-mapped
-                    return abs(info.frame.width - shownWin.width) < 2 && abs(info.frame.height - shownWin.height) < 2 ? above : nil
+                    let ok = abs(info.frame.width - shownWin.width) < 2 && abs(info.frame.height - shownWin.height) < 2
+                    if !ok { whyNoOrder = "tracked window size \(Int(info.frame.width))x\(Int(info.frame.height)) != mapped \(Int(shownWin.width))x\(Int(shownWin.height))" }
+                    return ok ? (Highlight.ignoreOcclusion ? [] : above) : nil
                 }
-                return abs(info.frame.minX - c.win.minX) < 2 && abs(info.frame.minY - c.win.minY) < 2
-                    && abs(info.frame.width - c.win.width) < 2 && abs(info.frame.height - c.win.height) < 2 ? above : nil
+                let ok = abs(info.frame.minX - c.win.minX) < 2 && abs(info.frame.minY - c.win.minY) < 2
+                    && abs(info.frame.width - c.win.width) < 2 && abs(info.frame.height - c.win.height) < 2
+                if !ok { whyNoOrder = "untracked window frame \(info.frame) != mapped \(c.win)" }
+                return ok ? (Highlight.ignoreOcclusion ? [] : above) : nil
             }
             if info.pid != me, (d[kCGWindowLayer as String] as? Int) == 0, ((d[kCGWindowAlpha as String] as? Double) ?? 1) > 0.1 { above.append(info.frame) }
         }
+        whyNoOrder = "target window not in on-screen list (other Space / minimized / hidden)"
         return nil
     }
 
